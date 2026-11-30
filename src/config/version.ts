@@ -4,10 +4,10 @@
  * その日の何番目のバージョンかを示すデイリー番号 (#1, #2, ...) を更新してください。
  */
 export const APP_VERSION = {
-  version: '2026.11.25.6',
-  date: '2026-11-25',
-  releaseNumber: 6,
+  version: '2026.11.30.3',
+  date: '2026-11-30',
+  releaseNumber: 3,
   timeZone: 'Asia/Tokyo (JST)',
-  display: 'v2026.11.25 #6 (JST)',
-  description: '通知テンプレート（Web Push・メール）のNAS集約永続化API（/api/notification-templates）および管理者メニューからのリアルタイム編集・保存・初期値リセット機能を実装'
+  display: 'v2026.11.30 #3 (JST)',
+  description: '在庫データで現場コードを初めて検出した際に連携通知を表示し、現行と在庫ツールで現場名が異なる場合は双方を比較して選択できるポップアップを追加'
 } as const;

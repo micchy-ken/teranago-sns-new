@@ -73,10 +73,15 @@ import {
   InspectionPosterType,
   InspectionWorkNoticeType,
   InspectionWebEntryType,
+  InspectionTimeSlotType,
+  getInspectionTimeSlotType,
+  resolveCalendarTimesForItem,
+  formatInspectionTimeLabel,
   parseInspectionExcel,
   generateSampleInspectionExcel,
   generateDemoInspectionItems,
   saveSiteMasterEntry,
+  fetchSiteMastersFromServer,
   applyMasterToItem,
   batchApplyMasterToItems,
   duplicateInspectionItem,
@@ -357,6 +362,7 @@ export function InspectionScheduler({
     posterType: 'none',
     workNoticeType: 'none',
     webEntryType: 'none',
+    timeSlotType: 'custom',
   });
 
   // メンバー登録時の部署フィルター（デフォルト：保守メンバーのみ）
@@ -426,7 +432,9 @@ export function InspectionScheduler({
         setCrmDataList(list);
       }
     });
-  }, []);
+    // サーバー保存の現場コード主軸マスターを最新取得（旧ローカルキャッシュも自動移行）
+    fetchSiteMastersFromServer(currentUser?.name).catch(() => {});
+  }, [currentUser?.name]);
 
   const crmByJobNoMap = useMemo(() => {
     const map = new Map<string, CrmInspectionData>();
@@ -933,13 +941,24 @@ export function InspectionScheduler({
     const otherItems = currentItems.filter((i) => !(i.status === 'placed' && i.assignedDate === dateKey));
 
     const updatedSameDay = sameDay.map((item) => {
-      // 既存の時間が設定されていれば維持、なければすべて9:00〜10:00を初期値とする
-      const startStr = item.assignedStartTime || '09:00';
-      let endStr = item.assignedEndTime;
-      if (!endStr) {
-        const [h, m] = startStr.split(':').map(Number);
-        const endH = Math.min(23, h + 1);
-        endStr = `${String(endH).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}`;
+      const slotType = getInspectionTimeSlotType(item);
+      let startStr: string;
+      let endStr: string;
+      if (slotType === 'undecided' || slotType === 'am') {
+        startStr = '09:00';
+        endStr = '10:00';
+      } else if (slotType === 'pm') {
+        startStr = '13:00';
+        endStr = '14:00';
+      } else {
+        // 既存の時間が設定されていれば維持、なければすべて9:00〜10:00を初期値とする
+        startStr = item.assignedStartTime || '09:00';
+        endStr = item.assignedEndTime || '';
+        if (!endStr) {
+          const [h, m] = startStr.split(':').map(Number);
+          const endH = Math.min(23, h + 1);
+          endStr = `${String(endH).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}`;
+        }
       }
       return {
         ...item,
@@ -947,6 +966,7 @@ export function InspectionScheduler({
         assignedDate: dateKey,
         assignedStartTime: startStr,
         assignedEndTime: endStr,
+        timeSlotType: slotType,
       };
     });
 
@@ -974,8 +994,9 @@ export function InspectionScheduler({
 
     if (!matchedEvent) return;
 
-    const startH = newStartTime || updatedItem.assignedStartTime || '09:00';
-    const endH = newEndTime || updatedItem.assignedEndTime || '10:00';
+    const resolvedTimes = resolveCalendarTimesForItem(updatedItem);
+    const startH = newStartTime || resolvedTimes.startTime;
+    const endH = newEndTime || resolvedTimes.endTime;
 
     const safeStartIso = ensureJstIsoString(`${newDateKey}T${startH}:00`);
     const safeEndIso = ensureJstIsoString(`${newDateKey}T${endH}:00`);
@@ -1008,9 +1029,15 @@ export function InspectionScheduler({
   }, [events, onUpdateEvent]);
 
   // ------------------------------------------
-  // 時間の30分刻み直接更新ハンドラー（仮配置＆確定済みの未ロック現場に対応）
+  // 時間帯区分（時間指定 / 未定 / AM / PM）＆ 30分刻み時間更新ハンドラー
+  // 未定: 09:00〜10:00 / AM: 09:00〜10:00 / PM: 13:00〜14:00 でカレンダー登録・同期
   // ------------------------------------------
-  const handleUpdateItemTime = (itemId: string, newStart: string, newEnd?: string) => {
+  const handleUpdateItemTimeSlot = (
+    itemId: string,
+    slotType: InspectionTimeSlotType,
+    newStart?: string,
+    newEnd?: string
+  ) => {
     const targetItem = items.find((i) => i.id === itemId);
     if (targetItem && targetItem.status === 'registered') {
       if (isItemReportLocked(targetItem)) {
@@ -1021,37 +1048,68 @@ export function InspectionScheduler({
 
     setItems((prev) =>
       prev.map((item) => {
-        if (item.id === itemId) {
-          let calculatedEnd = newEnd;
-          if (!calculatedEnd) {
-            const [h, m] = newStart.split(':').map(Number);
+        if (item.id !== itemId) return item;
+
+        let resolvedStart: string;
+        let resolvedEnd: string;
+
+        if (slotType === 'undecided' || slotType === 'am') {
+          resolvedStart = '09:00';
+          resolvedEnd = '10:00';
+        } else if (slotType === 'pm') {
+          resolvedStart = '13:00';
+          resolvedEnd = '14:00';
+        } else {
+          resolvedStart = newStart || item.assignedStartTime || '09:00';
+          if (newEnd) {
+            resolvedEnd = newEnd;
+          } else if (newStart) {
+            const [h, m] = resolvedStart.split(':').map(Number);
             const endH = Math.min(23, h + 1);
-            calculatedEnd = `${String(endH).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}`;
+            resolvedEnd = `${String(endH).padStart(2, '0')}:${String(m || 0).padStart(2, '0')}`;
+          } else {
+            resolvedEnd = item.assignedEndTime || '10:00';
           }
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
-              siteCode: item.siteCode,
-              siteName: item.siteName,
-              metaA: item.metaA,
-              lastPlacedStartTime: newStart,
-              lastPlacedEndTime: calculatedEnd,
-            });
-          }
-
-          // 確定済みアイテムならカレンダーイベント本体も即座に同期更新
-          if (item.status === 'registered' && item.assignedDate) {
-            syncCalendarEventForMovedItem(item, item.assignedDate, newStart, calculatedEnd);
-          }
-
-          return {
-            ...item,
-            assignedStartTime: newStart,
-            assignedEndTime: calculatedEnd,
-          };
         }
-        return item;
+
+        const nextMetaA: InspectionMetaA = {
+          ...item.metaA,
+          timeSlotType: slotType,
+        };
+
+        if (item.siteCode || item.jobNo) {
+          saveSiteMasterEntry(item.siteCode || item.jobNo, {
+            siteCode: item.siteCode,
+            jobNo: item.jobNo,
+            siteName: item.siteName,
+            metaA: nextMetaA,
+            lastPlacedStartTime: resolvedStart,
+            lastPlacedEndTime: resolvedEnd,
+            updatedBy: currentUser?.name,
+          });
+        }
+
+        const updatedItem: InspectionItem = {
+          ...item,
+          timeSlotType: slotType,
+          metaA: nextMetaA,
+          assignedStartTime: resolvedStart,
+          assignedEndTime: resolvedEnd,
+        };
+
+        // 確定済みアイテムならカレンダーイベント本体も即座に同期更新
+        if (item.status === 'registered' && item.assignedDate) {
+          syncCalendarEventForMovedItem(updatedItem, item.assignedDate, resolvedStart, resolvedEnd);
+        }
+
+        return updatedItem;
       })
     );
+  };
+
+  // 時間の30分刻み直接更新ハンドラー（時間指定モードとして更新）
+  const handleUpdateItemTime = (itemId: string, newStart: string, newEnd?: string) => {
+    handleUpdateItemTimeSlot(itemId, 'custom', newStart, newEnd);
   };
 
   // ------------------------------------------
@@ -1072,11 +1130,13 @@ export function InspectionScheduler({
             ...item.metaA,
             faxStatus: next,
           };
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
+          if (item.siteCode || item.jobNo) {
+            saveSiteMasterEntry(item.siteCode || item.jobNo, {
               siteCode: item.siteCode,
+              jobNo: item.jobNo,
               siteName: item.siteName,
               metaA: newMetaA,
+              updatedBy: currentUser?.name,
             });
           }
           return {
@@ -1104,11 +1164,13 @@ export function InspectionScheduler({
             ...item.metaA,
             mailStatus: next,
           };
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
+          if (item.siteCode || item.jobNo) {
+            saveSiteMasterEntry(item.siteCode || item.jobNo, {
               siteCode: item.siteCode,
+              jobNo: item.jobNo,
               siteName: item.siteName,
               metaA: newMetaA,
+              updatedBy: currentUser?.name,
             });
           }
           return {
@@ -1135,11 +1197,13 @@ export function InspectionScheduler({
             ...item.metaA,
             telStatus: next,
           };
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
+          if (item.siteCode || item.jobNo) {
+            saveSiteMasterEntry(item.siteCode || item.jobNo, {
               siteCode: item.siteCode,
+              jobNo: item.jobNo,
               siteName: item.siteName,
               metaA: newMetaA,
+              updatedBy: currentUser?.name,
             });
           }
           return {
@@ -1163,11 +1227,13 @@ export function InspectionScheduler({
             ...item.metaA,
             posterDone: nextDone,
           };
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
+          if (item.siteCode || item.jobNo) {
+            saveSiteMasterEntry(item.siteCode || item.jobNo, {
               siteCode: item.siteCode,
+              jobNo: item.jobNo,
               siteName: item.siteName,
               metaA: newMetaA,
+              updatedBy: currentUser?.name,
             });
           }
           return {
@@ -1191,11 +1257,13 @@ export function InspectionScheduler({
             ...item.metaA,
             workNoticeDone: nextDone,
           };
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
+          if (item.siteCode || item.jobNo) {
+            saveSiteMasterEntry(item.siteCode || item.jobNo, {
               siteCode: item.siteCode,
+              jobNo: item.jobNo,
               siteName: item.siteName,
               metaA: newMetaA,
+              updatedBy: currentUser?.name,
             });
           }
           return {
@@ -1219,11 +1287,13 @@ export function InspectionScheduler({
             ...item.metaA,
             webEntryDone: nextDone,
           };
-          if (item.jobNo) {
-            saveSiteMasterEntry(item.jobNo, {
+          if (item.siteCode || item.jobNo) {
+            saveSiteMasterEntry(item.siteCode || item.jobNo, {
               siteCode: item.siteCode,
+              jobNo: item.jobNo,
               siteName: item.siteName,
               metaA: newMetaA,
+              updatedBy: currentUser?.name,
             });
           }
           return {
@@ -1251,33 +1321,71 @@ export function InspectionScheduler({
       workNoticeDone: item.metaA?.workNoticeDone || false,
       webEntryType: item.metaA?.webEntryType || 'none',
       webEntryDone: item.metaA?.webEntryDone || false,
+      timeSlotType: getInspectionTimeSlotType(item),
     });
   };
 
   // 備考・メタデータ詳細モーダルを保存
   const handleSaveMetaModal = () => {
     if (!metaModalItem) return;
-    const newMetaA = {
+    const isLockedRegistered = metaModalItem.status === 'registered' && isItemReportLocked(metaModalItem);
+    const prevSlot = getInspectionTimeSlotType(metaModalItem);
+    const nextSlot: InspectionTimeSlotType = isLockedRegistered
+      ? prevSlot
+      : (metaDraft.timeSlotType || 'custom');
+
+    const newMetaA: InspectionMetaA = {
       ...metaModalItem.metaA,
       ...metaDraft,
+      timeSlotType: nextSlot,
     };
-    if (metaModalItem.jobNo) {
-      saveSiteMasterEntry(metaModalItem.jobNo, {
+
+    const resolvedTimes = resolveCalendarTimesForItem({
+      timeSlotType: nextSlot,
+      assignedStartTime: metaModalItem.assignedStartTime,
+      assignedEndTime: metaModalItem.assignedEndTime,
+    });
+
+    if (metaModalItem.siteCode || metaModalItem.jobNo) {
+      saveSiteMasterEntry(metaModalItem.siteCode || metaModalItem.jobNo, {
         siteCode: metaModalItem.siteCode,
+        jobNo: metaModalItem.jobNo,
         siteName: metaModalItem.siteName,
         metaA: newMetaA,
+        lastPlacedStartTime: resolvedTimes.startTime,
+        lastPlacedEndTime: resolvedTimes.endTime,
+        updatedBy: currentUser?.name,
       });
     }
+
+    const updatedTarget: InspectionItem = {
+      ...metaModalItem,
+      metaA: newMetaA,
+      timeSlotType: nextSlot,
+      ...(metaModalItem.assignedDate || metaModalItem.status === 'placed' || metaModalItem.status === 'registered'
+        ? {
+            assignedStartTime: resolvedTimes.startTime,
+            assignedEndTime: resolvedTimes.endTime,
+          }
+        : {}),
+    };
+
+    if (
+      metaModalItem.status === 'registered' &&
+      metaModalItem.assignedDate &&
+      !isLockedRegistered &&
+      prevSlot !== nextSlot
+    ) {
+      syncCalendarEventForMovedItem(
+        updatedTarget,
+        metaModalItem.assignedDate,
+        resolvedTimes.startTime,
+        resolvedTimes.endTime
+      );
+    }
+
     setItems((prev) =>
-      prev.map((item) => {
-        if (item.id === metaModalItem.id) {
-          return {
-            ...item,
-            metaA: newMetaA,
-          };
-        }
-        return item;
-      })
+      prev.map((item) => (item.id === metaModalItem.id ? updatedTarget : item))
     );
     setMetaModalItem(null);
   };
@@ -1290,6 +1398,9 @@ export function InspectionScheduler({
     reader.onload = async (e) => {
       const buffer = e.target?.result as ArrayBuffer;
       if (!buffer) return;
+
+      // 読込直前にサーバー最新の現場コードマスターを同期してからExcelを解析
+      await fetchSiteMastersFromServer(currentUser?.name).catch(() => {});
 
       const result = parseInspectionExcel(buffer, allUsers);
       if (result.error) {
@@ -1681,11 +1792,10 @@ export function InspectionScheduler({
         return;
       }
 
-      const startH = targetItem.assignedStartTime || '09:00';
-      const endH = targetItem.assignedEndTime || '10:00';
+      const { startTime: startH, endTime: endH } = resolveCalendarTimesForItem(targetItem);
 
       setItems((prev) =>
-        prev.map((i) => (i.id === itemId ? { ...i, assignedDate: newDateKey } : i))
+        prev.map((i) => (i.id === itemId ? { ...i, assignedDate: newDateKey, assignedStartTime: startH, assignedEndTime: endH } : i))
       );
 
       // カレンダーイベント本体を即座に連動更新
@@ -1765,11 +1875,10 @@ export function InspectionScheduler({
         return;
       }
       const newDateKey = targetItem.assignedDate;
-      const startH = droppedItem.assignedStartTime || '09:00';
-      const endH = droppedItem.assignedEndTime || '10:00';
+      const { startTime: startH, endTime: endH } = resolveCalendarTimesForItem(droppedItem);
 
       setItems((prev) =>
-        prev.map((i) => (i.id === droppedItemId ? { ...i, assignedDate: newDateKey } : i))
+        prev.map((i) => (i.id === droppedItemId ? { ...i, assignedDate: newDateKey, assignedStartTime: startH, assignedEndTime: endH } : i))
       );
 
       syncCalendarEventForMovedItem(droppedItem, newDateKey, startH, endH);
@@ -2033,11 +2142,14 @@ export function InspectionScheduler({
       const rawDate = (item.assignedDate || '').trim();
       const datePart = rawDate.includes('T') ? rawDate.split('T')[0] : rawDate;
 
-      const rawStart = (item.assignedStartTime || '09:00').trim();
+      const slotType = getInspectionTimeSlotType(item);
+      const resolvedTimes = resolveCalendarTimesForItem(item);
+
+      const rawStart = (resolvedTimes.startTime || '09:00').trim();
       const [sh, sm] = rawStart.includes(':') ? rawStart.split(':') : ['09', '00'];
       const startTime = `${String(Number(sh) || 9).padStart(2, '0')}:${String(Number(sm) || 0).padStart(2, '0')}`;
 
-      const rawEnd = (item.assignedEndTime || '10:00').trim();
+      const rawEnd = (resolvedTimes.endTime || '10:00').trim();
       const [eh, em] = rawEnd.includes(':') ? rawEnd.split(':') : ['10', '00'];
       const endTime = `${String(Number(eh) || 10).padStart(2, '0')}:${String(Number(em) || 0).padStart(2, '0')}`;
 
@@ -2051,6 +2163,7 @@ export function InspectionScheduler({
       const memoLines = [
         `【作業No】${item.jobNo || '未設定'}`,
         item.siteCode ? `【現場コード】${item.siteCode}` : '',
+        slotType !== 'custom' ? `【時間帯】${slotType === 'undecided' ? '未定' : slotType.toUpperCase()}` : '',
         `【台数】${item.quantity}台`,
         item.workName ? `【作業名】${item.workName}${item.workCategory ? ` (区分: ${item.workCategory})` : ''}` : '',
         item.contractNo ? `【契約No】${item.contractNo}` : '',
@@ -2102,11 +2215,16 @@ export function InspectionScheduler({
 
     const updatedItems = items.map((i) => {
       if (itemEventMap.has(i.id)) {
+        const slotType = getInspectionTimeSlotType(i);
+        const resolvedTimes = resolveCalendarTimesForItem(i);
         return {
           ...i,
           status: 'registered' as const,
           isConfirmed: true,
           eventId: itemEventMap.get(i.id),
+          timeSlotType: slotType,
+          assignedStartTime: resolvedTimes.startTime,
+          assignedEndTime: resolvedTimes.endTime,
           draftSavedAt: new Date().toISOString(),
         };
       }
@@ -2118,6 +2236,369 @@ export function InspectionScheduler({
     setCompletedCount(createdEvents.length);
     setCurrentStep('completed');
   };
+
+  // ------------------------------------------
+  // 共通UIヘルパー: 時間帯区分＆時間変更ポップオーバー（時間指定 / 未定 / AM / PM）
+  // カード上の入力欄を増やさず、既存の左上時間ボタンから直接切替可能
+  // ------------------------------------------
+  const renderTimePickerPopover = (item: InspectionItem, titleLabel = '時間帯・時間変更') => {
+    const slotType = getInspectionTimeSlotType(item);
+    const slotOptions: { id: InspectionTimeSlotType; label: string; activeCls: string }[] = [
+      { id: 'custom', label: '時間指定', activeCls: 'bg-indigo-600 text-white border-indigo-600' },
+      { id: 'undecided', label: '未定', activeCls: 'bg-slate-700 text-white border-slate-700' },
+      { id: 'am', label: 'AM', activeCls: 'bg-sky-600 text-white border-sky-600' },
+      { id: 'pm', label: 'PM', activeCls: 'bg-amber-600 text-white border-amber-600' },
+    ];
+    const slotCalendarHint =
+      slotType === 'undecided'
+        ? 'カレンダー登録: 09:00〜10:00（未定）'
+        : slotType === 'am'
+        ? 'カレンダー登録: 09:00〜10:00（AM）'
+        : slotType === 'pm'
+        ? 'カレンダー登録: 13:00〜14:00（PM）'
+        : null;
+
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="absolute left-0 top-full mt-1.5 z-30 bg-white rounded-xl border border-slate-200 shadow-xl p-3 w-64 space-y-2 ring-1 ring-slate-900/10 text-xs animate-in fade-in zoom-in-95 duration-100"
+      >
+        <div className="flex items-center justify-between pb-1 border-b border-slate-100">
+          <span className="font-bold text-slate-800 flex items-center gap-1">
+            <Clock className="w-3.5 h-3.5 text-indigo-600" />
+            {titleLabel}
+          </span>
+          <button
+            type="button"
+            onClick={() => setEditingTimeItemId(null)}
+            className="text-slate-400 hover:text-slate-600 text-xs font-bold px-1 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+
+        {/* 時間帯区分クイック切替（時間指定 / 未定 / AM / PM） */}
+        <div className="grid grid-cols-4 gap-1">
+          {slotOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                if (opt.id === 'custom') {
+                  handleUpdateItemTimeSlot(
+                    item.id,
+                    'custom',
+                    item.assignedStartTime || '09:00',
+                    item.assignedEndTime || '10:00'
+                  );
+                } else {
+                  handleUpdateItemTimeSlot(item.id, opt.id);
+                  setEditingTimeItemId(null);
+                }
+              }}
+              className={`px-1 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                slotType === opt.id
+                  ? `${opt.activeCls} shadow-2xs`
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {slotCalendarHint && (
+          <div className="px-2 py-1 bg-slate-50 border border-slate-200/80 rounded-lg text-[10px] font-semibold text-slate-600">
+            {slotCalendarHint}
+          </div>
+        )}
+
+        {/* 時間指定（30分刻み） */}
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="text-[10px] font-bold text-slate-500 block mb-1">
+              開始時刻
+            </label>
+            <select
+              value={item.assignedStartTime || '09:00'}
+              onChange={(e) => handleUpdateItemTime(item.id, e.target.value)}
+              className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500"
+            >
+              {TIME_OPTIONS_30MIN.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="text-[10px] font-bold text-slate-500 block mb-1">
+              終了時刻
+            </label>
+            <select
+              value={item.assignedEndTime || '10:00'}
+              onChange={(e) => handleUpdateItemTime(item.id, item.assignedStartTime || '09:00', e.target.value)}
+              className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500"
+            >
+              {TIME_OPTIONS_30MIN.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* クイックプリセットボタン */}
+        <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-1 flex-wrap">
+          {['09:00', '10:30', '13:00', '14:30', '16:00'].map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              onClick={() => {
+                handleUpdateItemTime(item.id, preset);
+                setEditingTimeItemId(null);
+              }}
+              className="px-1.5 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono text-[10px] font-bold rounded text-slate-600 transition-colors cursor-pointer"
+            >
+              {preset}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  // 時間帯区分に応じたボタン配色クラス
+  const getTimeBadgeColorClass = (
+    item: InspectionItem,
+    defaultCls: string
+  ): string => {
+    const slotType = getInspectionTimeSlotType(item);
+    if (slotType === 'undecided') {
+      return 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300';
+    }
+    if (slotType === 'am') {
+      return 'bg-sky-50 hover:bg-sky-100 text-sky-800 border-sky-300';
+    }
+    if (slotType === 'pm') {
+      return 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300';
+    }
+    return defaultCls;
+  };
+
+  // ------------------------------------------
+  // 共通UIヘルパー: ステータスボタン群（Fax/Mail/Tel/貼紙/作業届/WEB入力）
+  // 未配置・仮配置・確定済（報告書受領済含む）のいずれでもクリック編集可能
+  // ------------------------------------------
+  const renderMetaStatusButtons = (item: InspectionItem, wrapperClassName = 'flex items-center gap-1 flex-wrap') => {
+    const hasAnyStatus =
+      (item.metaA?.faxStatus && item.metaA.faxStatus !== 'none') ||
+      (item.metaA?.mailStatus && item.metaA.mailStatus !== 'none') ||
+      (item.metaA?.telStatus && item.metaA.telStatus !== 'none') ||
+      (item.metaA?.posterType && item.metaA.posterType !== 'none') ||
+      (item.metaA?.workNoticeType && item.metaA.workNoticeType !== 'none') ||
+      (item.metaA?.webEntryType && item.metaA.webEntryType !== 'none');
+
+    if (!hasAnyStatus) return null;
+
+    return (
+      <div className={wrapperClassName} onMouseDown={(e) => e.stopPropagation()}>
+        {/* Faxボタン (必要:赤 -> 送付済:黄 -> 確定済:緑) */}
+        {item.metaA?.faxStatus && item.metaA.faxStatus !== 'none' && (
+          <button
+            type="button"
+            onClick={(e) => handleCycleFaxStatus(item.id, e)}
+            className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs whitespace-nowrap shrink-0 ${
+              item.metaA.faxStatus === 'required'
+                ? 'bg-rose-600 text-white hover:bg-rose-700'
+                : item.metaA.faxStatus === 'sent'
+                ? 'bg-amber-400 text-slate-950 font-black hover:bg-amber-500'
+                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+            }`}
+            title={`Fax: ${
+              item.metaA.faxStatus === 'required'
+                ? '必要(赤)'
+                : item.metaA.faxStatus === 'sent'
+                ? '送付済(黄)'
+                : '確定済(緑)'
+            } (クリックで切替)`}
+          >
+            Fax
+          </button>
+        )}
+
+        {/* Mailボタン (必要:赤 -> 送付済:黄 -> 確定済:緑) */}
+        {item.metaA?.mailStatus && item.metaA.mailStatus !== 'none' && (
+          <button
+            type="button"
+            onClick={(e) => handleCycleMailStatus(item.id, e)}
+            className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs whitespace-nowrap shrink-0 ${
+              item.metaA.mailStatus === 'required'
+                ? 'bg-rose-600 text-white hover:bg-rose-700'
+                : item.metaA.mailStatus === 'sent'
+                ? 'bg-amber-400 text-slate-950 font-black hover:bg-amber-500'
+                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+            }`}
+            title={`Mail: ${
+              item.metaA.mailStatus === 'required'
+                ? '必要(赤)'
+                : item.metaA.mailStatus === 'sent'
+                ? '送付済(黄)'
+                : '確定済(緑)'
+            } (クリックで切替)`}
+          >
+            Mail
+          </button>
+        )}
+
+        {/* Telボタン (必要:赤 -> 確認済:緑) */}
+        {item.metaA?.telStatus && item.metaA.telStatus !== 'none' && (
+          <button
+            type="button"
+            onClick={(e) => handleCycleTelStatus(item.id, e)}
+            className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs whitespace-nowrap shrink-0 ${
+              item.metaA.telStatus === 'required'
+                ? 'bg-rose-600 text-white hover:bg-rose-700'
+                : 'bg-emerald-600 text-white hover:bg-emerald-700'
+            }`}
+            title={`Tel: ${item.metaA.telStatus === 'required' ? '必要(赤)' : '確認済(緑)'} (クリックで切替)`}
+          >
+            Tel
+          </button>
+        )}
+
+        {/* 貼紙ボタン (貼紙＋区分、クリックで未済:赤 ⇄ 済:濃い緑) */}
+        {item.metaA?.posterType && item.metaA.posterType !== 'none' && (() => {
+          const pType = item.metaA.posterType;
+          const label = pType === 'direct' ? '直接' : pType === 'mail' ? 'Mail' : pType === 'fax' ? 'Fax' : '郵送';
+          const isDone = Boolean(item.metaA.posterDone);
+          return (
+            <button
+              type="button"
+              onClick={(e) => handleTogglePosterDone(item.id, e)}
+              className="inline-flex items-center rounded text-[9px] overflow-hidden border border-sky-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all whitespace-nowrap shrink-0"
+              title={`貼紙${label}: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
+            >
+              <span className="px-1 py-0.5 bg-sky-100 text-sky-900 font-bold border-r border-sky-300 whitespace-nowrap">
+                貼紙
+              </span>
+              <span
+                className={`px-1.5 py-0.5 font-black transition-colors whitespace-nowrap ${
+                  isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
+                }`}
+              >
+                {label}
+              </span>
+            </button>
+          );
+        })()}
+
+        {/* 作業届ボタン (作業届＋区分、クリックで未済:赤 ⇄ 済:濃い緑) */}
+        {item.metaA?.workNoticeType && item.metaA.workNoticeType !== 'none' && (() => {
+          const label = item.metaA.workNoticeType === 'mail' ? 'Mail' : 'Fax';
+          const isDone = Boolean(item.metaA.workNoticeDone);
+          return (
+            <button
+              type="button"
+              onClick={(e) => handleToggleWorkNoticeDone(item.id, e)}
+              className="inline-flex items-center rounded text-[9px] overflow-hidden border border-indigo-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all whitespace-nowrap shrink-0"
+              title={`作業届${label}: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
+            >
+              <span className="px-1 py-0.5 bg-indigo-100 text-indigo-900 font-bold border-r border-indigo-300 whitespace-nowrap">
+                作業届
+              </span>
+              <span
+                className={`px-1.5 py-0.5 font-black transition-colors whitespace-nowrap ${
+                  isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
+                }`}
+              >
+                {label}
+              </span>
+            </button>
+          );
+        })()}
+
+        {/* WEB入力ボタン (WEB＋入力、クリックで未済:赤 ⇄ 済:濃い緑) */}
+        {item.metaA?.webEntryType && item.metaA.webEntryType !== 'none' && (() => {
+          const isDone = Boolean(item.metaA.webEntryDone);
+          return (
+            <button
+              type="button"
+              onClick={(e) => handleToggleWebEntryDone(item.id, e)}
+              className="inline-flex items-center rounded text-[9px] overflow-hidden border border-purple-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all whitespace-nowrap shrink-0"
+              title={`WEB入力: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
+            >
+              <span className="px-1 py-0.5 bg-purple-100 text-purple-900 font-bold border-r border-purple-300 whitespace-nowrap">
+                WEB
+              </span>
+              <span
+                className={`px-1.5 py-0.5 font-black transition-colors whitespace-nowrap ${
+                  isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
+                }`}
+              >
+                入力
+              </span>
+            </button>
+          );
+        })()}
+      </div>
+    );
+  };
+
+  // 共通UIヘルパー: 付箋風の備考欄（備考あり＝全幅付箋表示、未記入＝コンパクトな「アイコン＋」ボタン）
+  const renderRemarksStickyNote = (item: InspectionItem, compact = false) => {
+    const trimmedRemarks = item.metaA?.remarks?.trim() || '';
+    const hasRemarks = trimmedRemarks.length > 0;
+
+    if (!hasRemarks) {
+      return (
+        <div className={compact ? 'mt-1.5 flex justify-end' : 'mt-1 flex justify-end'}>
+          <button
+            type="button"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => handleOpenMetaModal(item, e)}
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-slate-50/90 hover:bg-amber-50 text-slate-400 hover:text-amber-700 border border-dashed border-slate-300 hover:border-amber-300 transition-colors cursor-pointer text-[10px] font-bold leading-none whitespace-nowrap"
+            title="クリックして備考・全ステータス（Fax/Mail/Tel/貼紙/作業届/WEB入力）を設定"
+          >
+            <StickyNote className="w-3 h-3 shrink-0" />
+            <span>＋</span>
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className={compact ? 'mt-1.5 flex justify-end' : 'mt-1 flex justify-end'}>
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => handleOpenMetaModal(item, e)}
+          className="relative group/note w-full bg-amber-100 hover:bg-amber-200 text-amber-950 px-2 py-1 rounded-md border border-amber-300 shadow-2xs transform rotate-0.5 hover:rotate-0 transition-all cursor-pointer"
+          title={`備考: ${trimmedRemarks} (クリックで備考・ステータスを編集)`}
+        >
+          <div className="flex items-center gap-1.5 text-[10px] font-bold text-amber-900 leading-tight">
+            <StickyNote className="w-3 h-3 text-amber-700 shrink-0" />
+            <span className="truncate">{trimmedRemarks}</span>
+          </div>
+
+          <div className="hidden group-hover/note:block absolute bottom-full right-0 mb-1.5 z-30 w-64 max-w-xs p-2.5 bg-amber-950 text-amber-50 text-[11px] font-normal rounded-lg shadow-xl whitespace-normal break-words pointer-events-none animate-in fade-in zoom-in-95 duration-100">
+            <div className="font-bold text-amber-300 text-[10px] mb-1 flex items-center gap-1 border-b border-amber-800/80 pb-0.5">
+              <StickyNote className="w-3 h-3 text-amber-400 shrink-0" />
+              <span>備考メモ（全文）</span>
+            </div>
+            <div className="leading-relaxed whitespace-pre-wrap">{trimmedRemarks}</div>
+            <div className="absolute top-full right-6 -mt-1 border-4 border-transparent border-t-amber-950" />
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  // 詳細モーダル表示中の最新アイテム参照（ステータス・備考更新を即座に反映するため）
+  const activeDetailItem = detailModalItem
+    ? items.find((i) => i.id === detailModalItem.id) || detailModalItem
+    : null;
 
   return (
     <div className="w-full max-w-7xl mx-auto space-y-6 pb-12">
@@ -3065,129 +3546,8 @@ export function InspectionScheduler({
                                 )}
                               </div>
 
-                              {/* 右上: 「なし」以外のステータスボタン（Fax/Mail/Tel）＆済切替ボタン（貼紙/作業届/WEB入力） */}
-                              <div className="flex items-center gap-1 flex-wrap justify-end">
-                                {/* Faxボタン (必要:赤 -> 送付済:黄 -> 確定済:緑) */}
-                                {item.metaA?.faxStatus && item.metaA.faxStatus !== 'none' && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => handleCycleFaxStatus(item.id, e)}
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs ${
-                                      item.metaA.faxStatus === 'required'
-                                        ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                        : item.metaA.faxStatus === 'sent'
-                                        ? 'bg-amber-400 text-slate-950 font-black hover:bg-amber-500'
-                                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                    }`}
-                                    title={`Fax: ${item.metaA.faxStatus === 'required' ? '必要(赤)' : item.metaA.faxStatus === 'sent' ? '送付済(黄)' : '確定済(緑)'} (クリックで切替)`}
-                                  >
-                                    Fax
-                                  </button>
-                                )}
-
-                                {/* Mailボタン (必要:赤 -> 送付済:黄 -> 確定済:緑) */}
-                                {item.metaA?.mailStatus && item.metaA.mailStatus !== 'none' && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => handleCycleMailStatus(item.id, e)}
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs ${
-                                      item.metaA.mailStatus === 'required'
-                                        ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                        : item.metaA.mailStatus === 'sent'
-                                        ? 'bg-amber-400 text-slate-950 font-black hover:bg-amber-500'
-                                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                    }`}
-                                    title={`Mail: ${item.metaA.mailStatus === 'required' ? '必要(赤)' : item.metaA.mailStatus === 'sent' ? '送付済(黄)' : '確定済(緑)'} (クリックで切替)`}
-                                  >
-                                    Mail
-                                  </button>
-                                )}
-
-                                {/* Telボタン (必要:赤 -> 確認済:緑) */}
-                                {item.metaA?.telStatus && item.metaA.telStatus !== 'none' && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => handleCycleTelStatus(item.id, e)}
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs ${
-                                      item.metaA.telStatus === 'required'
-                                        ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                    }`}
-                                    title={`Tel: ${item.metaA.telStatus === 'required' ? '必要(赤)' : '確認済(緑)'} (クリックで切替)`}
-                                  >
-                                    Tel
-                                  </button>
-                                )}
-
-                                {/* 貼紙ボタン (貼紙＋区分、クリックで未済:赤 ⇄ 済:濃い緑) */}
-                                {item.metaA?.posterType && item.metaA.posterType !== 'none' && (() => {
-                                  const pType = item.metaA.posterType;
-                                  const label = pType === 'direct' ? '直接' : pType === 'mail' ? 'Mail' : pType === 'fax' ? 'Fax' : '郵送';
-                                  const isDone = Boolean(item.metaA.posterDone);
-                                  return (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleTogglePosterDone(item.id, e)}
-                                      className="inline-flex items-center rounded text-[9px] overflow-hidden border border-sky-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all"
-                                      title={`貼紙${label}: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
-                                    >
-                                      <span className="px-1 py-0.5 bg-sky-100 text-sky-900 font-bold border-r border-sky-300">
-                                        貼紙
-                                      </span>
-                                      <span className={`px-1.5 py-0.5 font-black transition-colors ${
-                                        isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
-                                      }`}>
-                                        {label}
-                                      </span>
-                                    </button>
-                                  );
-                                })()}
-
-                                {/* 作業届ボタン (作業届＋区分、クリックで未済:赤 ⇄ 済:濃い緑) */}
-                                {item.metaA?.workNoticeType && item.metaA.workNoticeType !== 'none' && (() => {
-                                  const label = item.metaA.workNoticeType === 'mail' ? 'Mail' : 'Fax';
-                                  const isDone = Boolean(item.metaA.workNoticeDone);
-                                  return (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleToggleWorkNoticeDone(item.id, e)}
-                                      className="inline-flex items-center rounded text-[9px] overflow-hidden border border-indigo-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all"
-                                      title={`作業届${label}: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
-                                    >
-                                      <span className="px-1 py-0.5 bg-indigo-100 text-indigo-900 font-bold border-r border-indigo-300">
-                                        作業届
-                                      </span>
-                                      <span className={`px-1.5 py-0.5 font-black transition-colors ${
-                                        isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
-                                      }`}>
-                                        {label}
-                                      </span>
-                                    </button>
-                                  );
-                                })()}
-
-                                {/* WEB入力ボタン (WEB＋入力、クリックで未済:赤 ⇄ 済:濃い緑) */}
-                                {item.metaA?.webEntryType && item.metaA.webEntryType !== 'none' && (() => {
-                                  const isDone = Boolean(item.metaA.webEntryDone);
-                                  return (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleToggleWebEntryDone(item.id, e)}
-                                      className="inline-flex items-center rounded text-[9px] overflow-hidden border border-purple-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all"
-                                      title={`WEB入力: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
-                                    >
-                                      <span className="px-1 py-0.5 bg-purple-100 text-purple-900 font-bold border-r border-purple-300">
-                                        WEB
-                                      </span>
-                                      <span className={`px-1.5 py-0.5 font-black transition-colors ${
-                                        isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
-                                      }`}>
-                                        入力
-                                      </span>
-                                    </button>
-                                  );
-                                })()}
-                              </div>
+                              {/* 右上: ステータスボタン群（折り返し防止・共通ヘルパー使用） */}
+                              {renderMetaStatusButtons(item, 'flex items-center gap-1 flex-wrap justify-end')}
                             </div>
 
                             <h4 className="text-xs font-bold text-slate-900 group-hover:text-indigo-600 transition-colors">
@@ -3227,33 +3587,8 @@ export function InspectionScheduler({
                               </div>
                             )}
 
-                            {/* 付箋風の備考欄 (客先規則の真下に重なるように配置・ホバーで全文表示) */}
-                            <div className="mt-1 flex justify-end">
-                              <div
-                                onClick={(e) => handleOpenMetaModal(item, e)}
-                                className="relative group/note w-full bg-amber-100 hover:bg-amber-200 text-amber-950 px-2 py-1 rounded-md border border-amber-300 shadow-2xs transform rotate-0.5 hover:rotate-0 transition-all cursor-pointer"
-                                title={item.metaA?.remarks ? `備考: ${item.metaA.remarks}` : 'クリックして備考・全ステータス（Fax/Mail/Tell/貼紙/作業届/WEB入力）を変更'}
-                              >
-                                <div className="flex items-center gap-1.5 text-[10px] font-bold text-amber-900 leading-tight">
-                                  <StickyNote className="w-3 h-3 text-amber-700 shrink-0" />
-                                  <span className="truncate">
-                                    {item.metaA?.remarks ? item.metaA.remarks : '＋ 備考・ステータス設定'}
-                                  </span>
-                                </div>
-
-                                {/* マウスホバーで全文表示する吹き出し */}
-                                {item.metaA?.remarks && (
-                                  <div className="hidden group-hover/note:block absolute bottom-full right-0 mb-1.5 z-30 w-64 max-w-xs p-2.5 bg-amber-950 text-amber-50 text-[11px] font-normal rounded-lg shadow-xl whitespace-normal break-words pointer-events-none animate-in fade-in zoom-in-95 duration-100">
-                                    <div className="font-bold text-amber-300 text-[10px] mb-1 flex items-center gap-1 border-b border-amber-800/80 pb-0.5">
-                                      <StickyNote className="w-3 h-3 text-amber-400 shrink-0" />
-                                      <span>備考メモ（全文）</span>
-                                    </div>
-                                    <div className="leading-relaxed whitespace-pre-wrap">{item.metaA.remarks}</div>
-                                    <div className="absolute top-full right-6 -mt-1 border-4 border-transparent border-t-amber-950" />
-                                  </div>
-                                )}
-                              </div>
-                            </div>
+                            {/* 付箋風の備考欄 (備考あり＝全幅付箋、未記入＝コンパクトボタン) */}
+                            {renderRemarksStickyNote(item)}
                           </div>
                         </div>
 
@@ -3305,7 +3640,7 @@ export function InspectionScheduler({
                             <div className="w-full flex items-center justify-between gap-1 flex-wrap">
                               <span className="text-indigo-800 font-bold flex items-center gap-1 bg-indigo-50 px-2 py-0.5 rounded text-[11px] border border-indigo-100">
                                 <CalendarIcon className="w-3 h-3 text-indigo-600" />
-                                仮: {item.assignedDate?.slice(5)} ({item.assignedStartTime})
+                                仮: {item.assignedDate?.slice(5)} ({formatInspectionTimeLabel(item, true)})
                               </span>
                               <button
                                 onClick={() => handleRemoveFromCalendar(item.id)}
@@ -3326,7 +3661,7 @@ export function InspectionScheduler({
                               ) : (
                                 <span className="text-emerald-900 font-bold flex items-center gap-1 bg-emerald-100 px-2 py-0.5 rounded text-[11px] border border-emerald-300" title="確定済み（ドラッグしてカレンダーの別日へドロップ可能）">
                                   <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                  確定済: {item.assignedDate?.slice(5)} ({item.assignedStartTime})
+                                  確定済: {item.assignedDate?.slice(5)} ({formatInspectionTimeLabel(item, true)})
                                 </span>
                               )}
                               {!isReportLocked && (
@@ -3583,7 +3918,7 @@ export function InspectionScheduler({
                                   {/* カード上部: 左上に時間変更ボタン ＆ 右上にステータスボタン群/解除ボタン */}
                                   <div>
                                     <div className="flex items-center justify-between gap-1 mb-1.5 relative">
-                                      {/* 左上: 時間直接変更ボタン (30分刻み) */}
+                                      {/* 左上: 時間・時間帯区分（未定/AM/PM/時間指定）変更ボタン */}
                                       <div className="relative">
                                         <button
                                           type="button"
@@ -3591,221 +3926,22 @@ export function InspectionScheduler({
                                             e.stopPropagation();
                                             setEditingTimeItemId(isEditingTime ? null : placed.id);
                                           }}
-                                          className="px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-mono font-bold rounded-lg border border-emerald-200 transition-colors cursor-pointer flex items-center gap-1 shadow-2xs"
-                                          title="クリックして時間を直接変更 (30分刻み)"
+                                          className={`px-2 py-0.5 text-xs font-mono font-bold rounded-lg border transition-colors cursor-pointer flex items-center gap-1 shadow-2xs whitespace-nowrap ${getTimeBadgeColorClass(
+                                            placed,
+                                            'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                                          )}`}
+                                          title="クリックして時間帯（未定/AM/PM）や開始・終了時間を変更"
                                         >
-                                          <Clock className="w-3 h-3 text-emerald-600" />
-                                          <span>{placed.assignedStartTime || '09:00'} - {placed.assignedEndTime || '10:00'}</span>
-                                          <ChevronDown className="w-3 h-3 text-emerald-600" />
+                                          <Clock className="w-3 h-3 opacity-75" />
+                                          <span>{formatInspectionTimeLabel(placed)}</span>
+                                          <ChevronDown className="w-3 h-3 opacity-75" />
                                         </button>
 
-                                        {/* 30分刻みの時間クイック選択ポップオーバー */}
-                                        {isEditingTime && (
-                                          <div
-                                            onClick={(e) => e.stopPropagation()}
-                                            className="absolute left-0 top-full mt-1.5 z-30 bg-white rounded-xl border border-slate-200 shadow-xl p-3 w-64 space-y-2 ring-1 ring-slate-900/10 text-xs animate-in fade-in zoom-in-95 duration-100"
-                                          >
-                                            <div className="flex items-center justify-between pb-1 border-b border-slate-100">
-                                              <span className="font-bold text-slate-800 flex items-center gap-1">
-                                                <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                                                時間変更 (30分刻み)
-                                              </span>
-                                              <button
-                                                type="button"
-                                                onClick={() => setEditingTimeItemId(null)}
-                                                className="text-slate-400 hover:text-slate-600 text-xs font-bold px-1"
-                                              >
-                                                ✕
-                                              </button>
-                                            </div>
-
-                                            <div className="grid grid-cols-2 gap-2">
-                                              <div>
-                                                <label className="text-[10px] font-bold text-slate-500 block mb-1">
-                                                  開始時刻
-                                                </label>
-                                                <select
-                                                  value={placed.assignedStartTime || '09:00'}
-                                                  onChange={(e) => {
-                                                    const newStart = e.target.value;
-                                                    handleUpdateItemTime(placed.id, newStart);
-                                                  }}
-                                                  className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500"
-                                                >
-                                                  {TIME_OPTIONS_30MIN.map((t) => (
-                                                    <option key={t} value={t}>
-                                                      {t}
-                                                    </option>
-                                                  ))}
-                                                </select>
-                                              </div>
-
-                                              <div>
-                                                <label className="text-[10px] font-bold text-slate-500 block mb-1">
-                                                  終了時刻
-                                                </label>
-                                                <select
-                                                  value={placed.assignedEndTime || '10:00'}
-                                                  onChange={(e) => {
-                                                    const newEnd = e.target.value;
-                                                    handleUpdateItemTime(placed.id, placed.assignedStartTime || '09:00', newEnd);
-                                                  }}
-                                                  className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500"
-                                                >
-                                                  {TIME_OPTIONS_30MIN.map((t) => (
-                                                    <option key={t} value={t}>
-                                                      {t}
-                                                    </option>
-                                                  ))}
-                                                </select>
-                                              </div>
-                                            </div>
-
-                                            {/* クイックプリセットボタン */}
-                                            <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-1 flex-wrap">
-                                              {['09:00', '10:30', '13:00', '14:30', '16:00'].map((preset) => (
-                                                <button
-                                                  key={preset}
-                                                  type="button"
-                                                  onClick={() => {
-                                                    handleUpdateItemTime(placed.id, preset);
-                                                    setEditingTimeItemId(null);
-                                                  }}
-                                                  className="px-1.5 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono text-[10px] font-bold rounded text-slate-600 transition-colors"
-                                                >
-                                                  {preset}
-                                                </button>
-                                              ))}
-                                            </div>
-                                          </div>
-                                        )}
+                                        {/* 時間帯区分＆30分刻みの時間クイック選択ポップオーバー */}
+                                        {isEditingTime && renderTimePickerPopover(placed, '時間帯・時間変更')}
                                       </div>
 
-                                      <div className="flex items-center gap-1">
-                                        {/* 右上: 「なし」以外のステータスボタン（Fax/Mail/Tel）＆済切替ボタン（貼紙/作業届/WEB入力） */}
-                                        <div className="flex items-center gap-1 flex-wrap justify-end">
-                                          {/* Faxボタン (必要:赤 -> 送付済:黄 -> 確定済:緑) */}
-                                          {placed.metaA?.faxStatus && placed.metaA.faxStatus !== 'none' && (
-                                            <button
-                                              type="button"
-                                              onClick={(e) => handleCycleFaxStatus(placed.id, e)}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs ${
-                                                placed.metaA.faxStatus === 'required'
-                                                  ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                                  : placed.metaA.faxStatus === 'sent'
-                                                  ? 'bg-amber-400 text-slate-950 font-black hover:bg-amber-500'
-                                                  : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                              }`}
-                                              title={`Fax: ${placed.metaA.faxStatus === 'required' ? '必要(赤)' : placed.metaA.faxStatus === 'sent' ? '送付済(黄)' : '確定済(緑)'} (クリックで切替)`}
-                                            >
-                                              Fax
-                                            </button>
-                                          )}
-
-                                          {/* Mailボタン (必要:赤 -> 送付済:黄 -> 確定済:緑) */}
-                                          {placed.metaA?.mailStatus && placed.metaA.mailStatus !== 'none' && (
-                                            <button
-                                              type="button"
-                                              onClick={(e) => handleCycleMailStatus(placed.id, e)}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs ${
-                                                placed.metaA.mailStatus === 'required'
-                                                  ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                                  : placed.metaA.mailStatus === 'sent'
-                                                  ? 'bg-amber-400 text-slate-950 font-black hover:bg-amber-500'
-                                                  : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                              }`}
-                                              title={`Mail: ${placed.metaA.mailStatus === 'required' ? '必要(赤)' : '送付済(黄)'} (クリックで切替)`}
-                                            >
-                                              Mail
-                                            </button>
-                                          )}
-
-                                          {/* Telボタン (必要:赤 -> 確認済:緑) */}
-                                          {placed.metaA?.telStatus && placed.metaA.telStatus !== 'none' && (
-                                            <button
-                                              type="button"
-                                              onClick={(e) => handleCycleTelStatus(placed.id, e)}
-                                              className={`px-1.5 py-0.5 rounded text-[9px] font-black tracking-tighter cursor-pointer transition-all shadow-2xs ${
-                                                placed.metaA.telStatus === 'required'
-                                                  ? 'bg-rose-600 text-white hover:bg-rose-700'
-                                                  : 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                              }`}
-                                              title={`Tel: ${placed.metaA.telStatus === 'required' ? '必要(赤)' : '確認済(緑)'} (クリックで切替)`}
-                                            >
-                                              Tel
-                                            </button>
-                                          )}
-
-                                          {/* 貼紙ボタン (貼紙＋区分、クリックで未済:赤 ⇄ 済:濃い緑) */}
-                                          {placed.metaA?.posterType && placed.metaA.posterType !== 'none' && (() => {
-                                            const pType = placed.metaA.posterType;
-                                            const label = pType === 'direct' ? '直接' : pType === 'mail' ? 'Mail' : pType === 'fax' ? 'Fax' : '郵送';
-                                            const isDone = Boolean(placed.metaA.posterDone);
-                                            return (
-                                              <button
-                                                type="button"
-                                                onClick={(e) => handleTogglePosterDone(placed.id, e)}
-                                                className="inline-flex items-center rounded text-[9px] overflow-hidden border border-sky-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all"
-                                                title={`貼紙${label}: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
-                                              >
-                                                <span className="px-1 py-0.5 bg-sky-100 text-sky-900 font-bold border-r border-sky-300">
-                                                  貼紙
-                                                </span>
-                                                <span className={`px-1.5 py-0.5 font-black transition-colors ${
-                                                  isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
-                                                }`}>
-                                                  {label}
-                                                </span>
-                                              </button>
-                                            );
-                                          })()}
-
-                                          {/* 作業届ボタン (作業届＋区分、クリックで未済:赤 ⇄ 済:濃い緑) */}
-                                          {placed.metaA?.workNoticeType && placed.metaA.workNoticeType !== 'none' && (() => {
-                                            const label = placed.metaA.workNoticeType === 'mail' ? 'Mail' : 'Fax';
-                                            const isDone = Boolean(placed.metaA.workNoticeDone);
-                                            return (
-                                              <button
-                                                type="button"
-                                                onClick={(e) => handleToggleWorkNoticeDone(placed.id, e)}
-                                                className="inline-flex items-center rounded text-[9px] overflow-hidden border border-indigo-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all"
-                                                title={`作業届${label}: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
-                                              >
-                                                <span className="px-1 py-0.5 bg-indigo-100 text-indigo-900 font-bold border-r border-indigo-300">
-                                                  作業届
-                                                </span>
-                                                <span className={`px-1.5 py-0.5 font-black transition-colors ${
-                                                  isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
-                                                }`}>
-                                                  {label}
-                                                </span>
-                                              </button>
-                                            );
-                                          })()}
-
-                                          {/* WEB入力ボタン (WEB＋入力、クリックで未済:赤 ⇄ 済:濃い緑) */}
-                                          {placed.metaA?.webEntryType && placed.metaA.webEntryType !== 'none' && (() => {
-                                            const isDone = Boolean(placed.metaA.webEntryDone);
-                                            return (
-                                              <button
-                                                type="button"
-                                                onClick={(e) => handleToggleWebEntryDone(placed.id, e)}
-                                                className="inline-flex items-center rounded text-[9px] overflow-hidden border border-purple-300 shadow-2xs cursor-pointer select-none hover:opacity-90 transition-all"
-                                                title={`WEB入力: ${isDone ? '済(濃緑)' : '未済(赤)'} (クリックで済/未済を切替)`}
-                                              >
-                                                <span className="px-1 py-0.5 bg-purple-100 text-purple-900 font-bold border-r border-purple-300">
-                                                  WEB
-                                                </span>
-                                                <span className={`px-1.5 py-0.5 font-black transition-colors ${
-                                                  isDone ? 'bg-emerald-700 text-white' : 'bg-rose-600 text-white'
-                                                }`}>
-                                                  入力
-                                                </span>
-                                              </button>
-                                            );
-                                          })()}
-                                        </div>
-
+                                      <div className="flex items-center gap-0.5 shrink-0">
                                         {/* 現場カード複製ボタン */}
                                         <button
                                           type="button"
@@ -3813,7 +3949,7 @@ export function InspectionScheduler({
                                             e.stopPropagation();
                                             handleDuplicateItem(placed);
                                           }}
-                                          className="text-slate-300 hover:text-indigo-600 hover:bg-indigo-50 p-1 rounded-md transition-colors cursor-pointer ml-1"
+                                          className="text-slate-300 hover:text-indigo-600 hover:bg-indigo-50 p-1 rounded-md transition-colors cursor-pointer"
                                           title="この現場カードを複製（コピー）"
                                         >
                                           <Copy className="w-3.5 h-3.5" />
@@ -3855,6 +3991,9 @@ export function InspectionScheduler({
                                       </span>
                                     </div>
 
+                                    {/* ステータスボタン群（Fax/Mail/Tel/貼紙/作業届/WEB入力・横一列に崩れず配置） */}
+                                    {renderMetaStatusButtons(placed, 'flex items-center gap-1 flex-wrap mt-1.5')}
+
                                     {/* 客先規則 */}
                                     {placed.customerRules && (
                                       <div
@@ -3874,33 +4013,8 @@ export function InspectionScheduler({
                                       </div>
                                     )}
 
-                                    {/* 付箋風の備考欄 (客先規則の真下に重なるように配置・ホバーで全文表示) */}
-                                    <div className="mt-1 flex justify-end">
-                                      <div
-                                        onClick={(e) => handleOpenMetaModal(placed, e)}
-                                        className="relative group/note w-full bg-amber-100 hover:bg-amber-200 text-amber-950 px-2 py-1 rounded-md border border-amber-300 shadow-2xs transform rotate-0.5 hover:rotate-0 transition-all cursor-pointer"
-                                        title={placed.metaA?.remarks ? `備考: ${placed.metaA.remarks}` : 'クリックして備考・全ステータス（Fax/Mail/Tell/貼紙/作業届/WEB入力）を変更'}
-                                      >
-                                        <div className="flex items-center gap-1.5 text-[10px] font-bold text-amber-900 leading-tight">
-                                          <StickyNote className="w-3 h-3 text-amber-700 shrink-0" />
-                                          <span className="truncate">
-                                            {placed.metaA?.remarks ? placed.metaA.remarks : '＋ 備考・ステータス設定'}
-                                          </span>
-                                        </div>
-
-                                        {/* マウスホバーで全文表示する吹き出し */}
-                                        {placed.metaA?.remarks && (
-                                          <div className="hidden group-hover/note:block absolute bottom-full right-0 mb-1.5 z-30 w-64 max-w-xs p-2.5 bg-amber-950 text-amber-50 text-[11px] font-normal rounded-lg shadow-xl whitespace-normal break-words pointer-events-none animate-in fade-in zoom-in-95 duration-100">
-                                            <div className="font-bold text-amber-300 text-[10px] mb-1 flex items-center gap-1 border-b border-amber-800/80 pb-0.5">
-                                              <StickyNote className="w-3 h-3 text-amber-400 shrink-0" />
-                                              <span>備考メモ（全文）</span>
-                                            </div>
-                                            <div className="leading-relaxed whitespace-pre-wrap">{placed.metaA.remarks}</div>
-                                            <div className="absolute top-full right-6 -mt-1 border-4 border-transparent border-t-amber-950" />
-                                          </div>
-                                        )}
-                                      </div>
-                                    </div>
+                                    {/* 付箋風の備考欄 (備考あり＝全幅付箋、未記入＝コンパクトボタン) */}
+                                    {renderRemarksStickyNote(placed)}
                                   </div>
                                 </div>
                               );
@@ -3965,12 +4079,12 @@ export function InspectionScheduler({
                               >
                                 <div>
                                   <div className="flex items-center justify-between gap-1 mb-1.5 relative">
-                                    {/* 時間バッジ（未ロックなら30分刻みで変更可能） */}
+                                    {/* 時間バッジ（未ロックなら時間帯区分・30分刻みで変更可能） */}
                                     <div className="relative">
                                       {isReportLocked ? (
-                                        <span className="px-2 py-0.5 bg-slate-200 text-slate-700 font-mono font-bold rounded text-xs flex items-center gap-1" title="点検報告書が提出済のため時間変更不可">
+                                        <span className="px-2 py-0.5 bg-slate-200 text-slate-700 font-mono font-bold rounded text-xs flex items-center gap-1 whitespace-nowrap" title="点検報告書が提出済のため時間変更不可">
                                           <Lock className="w-3 h-3 text-slate-500" />
-                                          {reg.assignedStartTime || '09:00'} - {reg.assignedEndTime || '10:00'}
+                                          {formatInspectionTimeLabel(reg)}
                                         </span>
                                       ) : (
                                         <button
@@ -3979,85 +4093,20 @@ export function InspectionScheduler({
                                             e.stopPropagation();
                                             setEditingTimeItemId(isEditingTime ? null : reg.id);
                                           }}
-                                          className="px-2 py-0.5 bg-white hover:bg-emerald-100 text-emerald-900 text-xs font-mono font-bold rounded-lg border border-emerald-300 transition-colors cursor-pointer flex items-center gap-1 shadow-2xs"
-                                          title="クリックして時間を直接変更 (30分刻み)"
+                                          className={`px-2 py-0.5 text-xs font-mono font-bold rounded-lg border transition-colors cursor-pointer flex items-center gap-1 shadow-2xs whitespace-nowrap ${getTimeBadgeColorClass(
+                                            reg,
+                                            'bg-white hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                                          )}`}
+                                          title="クリックして時間帯（未定/AM/PM）や開始・終了時間を変更"
                                         >
-                                          <Clock className="w-3 h-3 text-emerald-600" />
-                                          <span>{reg.assignedStartTime || '09:00'} - {reg.assignedEndTime || '10:00'}</span>
-                                          <ChevronDown className="w-3 h-3 text-emerald-600" />
+                                          <Clock className="w-3 h-3 opacity-75" />
+                                          <span>{formatInspectionTimeLabel(reg)}</span>
+                                          <ChevronDown className="w-3 h-3 opacity-75" />
                                         </button>
                                       )}
 
                                       {/* 時間クイック選択ポップオーバー */}
-                                      {!isReportLocked && isEditingTime && (
-                                        <div
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="absolute left-0 top-full mt-1.5 z-30 bg-white rounded-xl border border-slate-200 shadow-xl p-3 w-64 space-y-2 ring-1 ring-slate-900/10 text-xs animate-in fade-in zoom-in-95 duration-100"
-                                        >
-                                          <div className="flex items-center justify-between pb-1 border-b border-slate-100">
-                                            <span className="font-bold text-slate-800 flex items-center gap-1">
-                                              <Clock className="w-3.5 h-3.5 text-indigo-600" />
-                                              確定予定の時間変更
-                                            </span>
-                                            <button
-                                              type="button"
-                                              onClick={() => setEditingTimeItemId(null)}
-                                              className="text-slate-400 hover:text-slate-600 text-xs font-bold px-1"
-                                            >
-                                              ✕
-                                            </button>
-                                          </div>
-
-                                          <div className="grid grid-cols-2 gap-2">
-                                            <div>
-                                              <label className="text-[10px] font-bold text-slate-500 block mb-1">開始時刻</label>
-                                              <select
-                                                value={reg.assignedStartTime || '09:00'}
-                                                onChange={(e) => {
-                                                  const newStart = e.target.value;
-                                                  handleUpdateItemTime(reg.id, newStart);
-                                                }}
-                                                className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500"
-                                              >
-                                                {TIME_OPTIONS_30MIN.map((t) => (
-                                                  <option key={t} value={t}>{t}</option>
-                                                ))}
-                                              </select>
-                                            </div>
-                                            <div>
-                                              <label className="text-[10px] font-bold text-slate-500 block mb-1">終了時刻</label>
-                                              <select
-                                                value={reg.assignedEndTime || '10:00'}
-                                                onChange={(e) => {
-                                                  const newEnd = e.target.value;
-                                                  handleUpdateItemTime(reg.id, reg.assignedStartTime || '09:00', newEnd);
-                                                }}
-                                                className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold focus:ring-2 focus:ring-indigo-500"
-                                              >
-                                                {TIME_OPTIONS_30MIN.map((t) => (
-                                                  <option key={t} value={t}>{t}</option>
-                                                ))}
-                                              </select>
-                                            </div>
-                                          </div>
-
-                                          <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-1 flex-wrap">
-                                            {['09:00', '10:30', '13:00', '14:30', '16:00'].map((preset) => (
-                                              <button
-                                                key={preset}
-                                                type="button"
-                                                onClick={() => {
-                                                  handleUpdateItemTime(reg.id, preset);
-                                                  setEditingTimeItemId(null);
-                                                }}
-                                                className="px-1.5 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono text-[10px] font-bold rounded text-slate-600 transition-colors"
-                                              >
-                                                {preset}
-                                              </button>
-                                            ))}
-                                          </div>
-                                        </div>
-                                      )}
+                                      {!isReportLocked && isEditingTime && renderTimePickerPopover(reg, '確定予定の時間帯・時間変更')}
                                     </div>
 
                                     {/* 右上ステータスバッジ */}
@@ -4099,6 +4148,30 @@ export function InspectionScheduler({
                                       {reg.quantity}台
                                     </span>
                                   </div>
+
+                                  {/* 確定済でもステータスボタン（Fax/Mail/Tel/貼紙/作業届/WEB入力）をクリック編集可能 */}
+                                  {renderMetaStatusButtons(reg, 'flex items-center gap-1 flex-wrap mt-1.5')}
+
+                                  {/* 客先規則 */}
+                                  {reg.customerRules && (
+                                    <div
+                                      className="relative group/rule text-[10px] text-amber-800 bg-amber-50/90 border border-amber-200/80 px-1.5 py-0.5 rounded mt-1 truncate font-medium cursor-help"
+                                      title={`客先規則: ${reg.customerRules}`}
+                                    >
+                                      <span className="font-bold text-amber-900">客先規則:</span> {reg.customerRules}
+
+                                      <div className="hidden group-hover/rule:block absolute bottom-full left-0 mb-1.5 z-30 w-64 max-w-xs p-2 bg-slate-900 text-white text-[11px] font-normal rounded-lg shadow-xl whitespace-normal break-words pointer-events-none animate-in fade-in zoom-in-95 duration-100">
+                                        <div className="font-bold text-amber-300 text-[10px] mb-0.5 flex items-center gap-1">
+                                          <span>客先規則（全文）</span>
+                                        </div>
+                                        {reg.customerRules}
+                                        <div className="absolute top-full left-4 -mt-1 border-4 border-transparent border-t-slate-900" />
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* 確定済でも付箋クリックで備考・全ステータスを編集可能 */}
+                                  {renderRemarksStickyNote(reg)}
                                 </div>
 
                                 <div className="pt-2 border-t border-slate-200/60 flex items-center justify-between text-[10px] text-slate-600 gap-1 flex-wrap">
@@ -4429,7 +4502,7 @@ export function InspectionScheduler({
                                   <span>{item.assignedDate}</span>
                                 </div>
                                 <div className="text-slate-500 font-mono text-[11px]">
-                                  {item.assignedStartTime || '09:00'} - {item.assignedEndTime || '10:00'}
+                                  {formatInspectionTimeLabel(item)}
                                 </div>
                               </div>
                             ) : (
@@ -4451,79 +4524,23 @@ export function InspectionScheduler({
                                   />
                                 </div>
 
-                                {/* 時間変更ボタン ＆ 30分刻みポップオーバー */}
+                                {/* 時間帯・時間変更ボタン ＆ ポップオーバー */}
                                 <div className="relative">
                                   <button
                                     type="button"
                                     onClick={() => setEditingTimeItemId(isEditingTime ? null : item.id)}
-                                    className="px-2 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 font-mono text-[11px] font-bold rounded-lg border border-slate-200 transition-colors cursor-pointer flex items-center gap-1 shadow-2xs"
-                                    title="クリックして開始・終了時間を直接変更 (30分刻み)"
+                                    className={`px-2 py-0.5 font-mono text-[11px] font-bold rounded-lg border transition-colors cursor-pointer flex items-center gap-1 shadow-2xs whitespace-nowrap ${getTimeBadgeColorClass(
+                                      item,
+                                      'bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 border-slate-200'
+                                    )}`}
+                                    title="クリックして時間帯（未定/AM/PM）や開始・終了時間を変更"
                                   >
-                                    <Clock className="w-3 h-3 text-slate-500" />
-                                    <span>{item.assignedStartTime || '09:00'} - {item.assignedEndTime || '10:00'}</span>
-                                    <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                                    <Clock className="w-3 h-3 opacity-75" />
+                                    <span>{formatInspectionTimeLabel(item)}</span>
+                                    <ChevronDown className="w-2.5 h-2.5 opacity-75" />
                                   </button>
 
-                                  {isEditingTime && (
-                                    <div
-                                      onClick={(e) => e.stopPropagation()}
-                                      className="absolute left-0 top-full mt-1 z-30 bg-white rounded-xl border border-slate-200 shadow-xl p-3 w-60 space-y-2 ring-1 ring-slate-900/10 text-xs animate-in fade-in zoom-in-95 duration-100"
-                                    >
-                                      <div className="flex items-center justify-between pb-1 border-b border-slate-100">
-                                        <span className="font-bold text-slate-800">時間変更 (30分刻み)</span>
-                                        <button
-                                          type="button"
-                                          onClick={() => setEditingTimeItemId(null)}
-                                          className="text-slate-400 hover:text-slate-600 text-xs font-bold px-1"
-                                        >
-                                          ✕
-                                        </button>
-                                      </div>
-
-                                      <div className="grid grid-cols-2 gap-2">
-                                        <div>
-                                          <label className="text-[10px] font-bold text-slate-500 block mb-0.5">開始時刻</label>
-                                          <select
-                                            value={item.assignedStartTime || '09:00'}
-                                            onChange={(e) => handleUpdateItemTime(item.id, e.target.value)}
-                                            className="w-full px-1.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold"
-                                          >
-                                            {TIME_OPTIONS_30MIN.map((t) => (
-                                              <option key={t} value={t}>{t}</option>
-                                            ))}
-                                          </select>
-                                        </div>
-                                        <div>
-                                          <label className="text-[10px] font-bold text-slate-500 block mb-0.5">終了時刻</label>
-                                          <select
-                                            value={item.assignedEndTime || '10:00'}
-                                            onChange={(e) => handleUpdateItemTime(item.id, item.assignedStartTime || '09:00', e.target.value)}
-                                            className="w-full px-1.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold"
-                                          >
-                                            {TIME_OPTIONS_30MIN.map((t) => (
-                                              <option key={t} value={t}>{t}</option>
-                                            ))}
-                                          </select>
-                                        </div>
-                                      </div>
-
-                                      <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-1 flex-wrap">
-                                        {['09:00', '10:30', '13:00', '14:30', '16:00'].map((preset) => (
-                                          <button
-                                            key={preset}
-                                            type="button"
-                                            onClick={() => {
-                                              handleUpdateItemTime(item.id, preset);
-                                              setEditingTimeItemId(null);
-                                            }}
-                                            className="px-1.5 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono text-[10px] font-bold rounded text-slate-600"
-                                          >
-                                            {preset}
-                                          </button>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  )}
+                                  {isEditingTime && renderTimePickerPopover(item, '時間帯・時間変更')}
                                 </div>
                               </div>
                             )}
@@ -4594,7 +4611,7 @@ export function InspectionScheduler({
                             </div>
                           </td>
 
-                          {/* 地区 / 客先規則 */}
+                          {/* 地区 / 客先規則 / 備考・ステータス */}
                           <td className="py-3 px-3 align-top min-w-0">
                             <div className="text-slate-700 truncate font-medium" title={item.area ? `${item.area}${item.address ? ` (${item.address})` : ''}` : item.address}>
                               {item.area || item.address || '-'}
@@ -4604,6 +4621,8 @@ export function InspectionScheduler({
                                 規則: {item.customerRules}
                               </div>
                             )}
+                            {renderMetaStatusButtons(item, 'flex items-center gap-1 flex-wrap mt-1')}
+                            {renderRemarksStickyNote(item, true)}
                           </td>
 
                           {/* カレンダー参加メンバー (保守) */}
@@ -5041,11 +5060,11 @@ export function InspectionScheduler({
                                 <div className="relative">
                                   {isReportLocked ? (
                                     <span
-                                      className="px-2 py-0.5 bg-slate-200 text-slate-700 text-[11px] font-mono font-bold rounded-lg border border-slate-300 flex items-center gap-1"
+                                      className="px-2 py-0.5 bg-slate-200 text-slate-700 text-[11px] font-mono font-bold rounded-lg border border-slate-300 flex items-center gap-1 whitespace-nowrap"
                                       title="点検報告書が提出済のため時間変更不可"
                                     >
                                       <Lock className="w-3 h-3 text-slate-500" />
-                                      {item.assignedStartTime || '09:00'} - {item.assignedEndTime || '10:00'}
+                                      {formatInspectionTimeLabel(item)}
                                     </span>
                                   ) : (
                                     <>
@@ -5055,73 +5074,19 @@ export function InspectionScheduler({
                                           e.stopPropagation();
                                           setEditingTimeItemId(isEditingTime ? null : item.id);
                                         }}
-                                        className="px-2 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-800 text-[11px] font-mono font-bold rounded-lg border border-slate-200 transition-colors cursor-pointer flex items-center gap-1 shadow-2xs"
-                                        title="クリックして時間を直接変更 (30分刻み)"
+                                        className={`px-2 py-0.5 text-[11px] font-mono font-bold rounded-lg border transition-colors cursor-pointer flex items-center gap-1 shadow-2xs whitespace-nowrap ${getTimeBadgeColorClass(
+                                          item,
+                                          'bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-800 border-slate-200'
+                                        )}`}
+                                        title="クリックして時間帯（未定/AM/PM）や開始・終了時間を変更"
                                       >
-                                        <Clock className="w-3 h-3 text-indigo-600" />
-                                        <span>{item.assignedStartTime || '09:00'} - {item.assignedEndTime || '10:00'}</span>
-                                        <ChevronDown className="w-2.5 h-2.5 text-slate-400" />
+                                        <Clock className="w-3 h-3 opacity-75" />
+                                        <span>{formatInspectionTimeLabel(item)}</span>
+                                        <ChevronDown className="w-2.5 h-2.5 opacity-75" />
                                       </button>
 
                                       {/* 時間ポップオーバー */}
-                                      {isEditingTime && (
-                                        <div
-                                          onClick={(e) => e.stopPropagation()}
-                                          className="absolute left-0 top-full mt-1 z-30 bg-white rounded-xl border border-slate-200 shadow-xl p-3 w-60 space-y-2 ring-1 ring-slate-900/10 text-xs animate-in fade-in zoom-in-95 duration-100"
-                                        >
-                                          <div className="flex items-center justify-between pb-1 border-b border-slate-100">
-                                            <span className="font-bold text-slate-800">時間変更 (30分刻み)</span>
-                                            <button
-                                              type="button"
-                                              onClick={() => setEditingTimeItemId(null)}
-                                              className="text-slate-400 hover:text-slate-600 text-xs font-bold px-1"
-                                            >
-                                              ✕
-                                            </button>
-                                          </div>
-                                          <div className="grid grid-cols-2 gap-2">
-                                            <div>
-                                              <label className="text-[10px] font-bold text-slate-500 block mb-0.5">開始時刻</label>
-                                              <select
-                                                value={item.assignedStartTime || '09:00'}
-                                                onChange={(e) => handleUpdateItemTime(item.id, e.target.value)}
-                                                className="w-full px-1.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold"
-                                              >
-                                                {TIME_OPTIONS_30MIN.map((t) => (
-                                                  <option key={t} value={t}>{t}</option>
-                                                ))}
-                                              </select>
-                                            </div>
-                                            <div>
-                                              <label className="text-[10px] font-bold text-slate-500 block mb-0.5">終了時刻</label>
-                                              <select
-                                                value={item.assignedEndTime || '10:00'}
-                                                onChange={(e) => handleUpdateItemTime(item.id, item.assignedStartTime || '09:00', e.target.value)}
-                                                className="w-full px-1.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono font-bold"
-                                              >
-                                                {TIME_OPTIONS_30MIN.map((t) => (
-                                                  <option key={t} value={t}>{t}</option>
-                                                ))}
-                                              </select>
-                                            </div>
-                                          </div>
-                                          <div className="pt-1 border-t border-slate-100 flex items-center justify-between gap-1 flex-wrap">
-                                            {['09:00', '10:30', '13:00', '14:30', '16:00'].map((preset) => (
-                                              <button
-                                                key={preset}
-                                                type="button"
-                                                onClick={() => {
-                                                  handleUpdateItemTime(item.id, preset);
-                                                  setEditingTimeItemId(null);
-                                                }}
-                                                className="px-1.5 py-0.5 bg-slate-100 hover:bg-indigo-50 hover:text-indigo-600 font-mono text-[10px] font-bold rounded text-slate-600 transition-colors"
-                                              >
-                                                {preset}
-                                              </button>
-                                            ))}
-                                          </div>
-                                        </div>
-                                      )}
+                                      {isEditingTime && renderTimePickerPopover(item, '時間帯・時間変更')}
                                     </>
                                   )}
                                 </div>
@@ -5157,7 +5122,7 @@ export function InspectionScheduler({
                                 </div>
                               </div>
 
-                              {/* 中段: 現場名 ＆ 区分・台数 */}
+                              {/* 中段: 現場名 ＆ 区分・台数 ＆ ステータス・備考 */}
                               <div>
                                 <h4
                                   className="text-xs font-bold text-slate-900 truncate"
@@ -5176,6 +5141,23 @@ export function InspectionScheduler({
                                   <span className="font-semibold text-slate-700">{item.quantity}台</span>
                                   {item.area && <span className="truncate max-w-[100px]">({item.area})</span>}
                                 </div>
+                                {renderMetaStatusButtons(item, 'flex items-center gap-1 flex-wrap mt-1.5')}
+                                {item.customerRules && (
+                                  <div
+                                    className="relative group/rule text-[10px] text-amber-800 bg-amber-50/90 border border-amber-200/80 px-1.5 py-0.5 rounded mt-1 truncate font-medium cursor-help"
+                                    title={`客先規則: ${item.customerRules}`}
+                                  >
+                                    <span className="font-bold text-amber-900">客先規則:</span> {item.customerRules}
+                                    <div className="hidden group-hover/rule:block absolute bottom-full left-0 mb-1.5 z-30 w-64 max-w-xs p-2 bg-slate-900 text-white text-[11px] font-normal rounded-lg shadow-xl whitespace-normal break-words pointer-events-none animate-in fade-in zoom-in-95 duration-100">
+                                      <div className="font-bold text-amber-300 text-[10px] mb-0.5 flex items-center gap-1">
+                                        <span>客先規則（全文）</span>
+                                      </div>
+                                      {item.customerRules}
+                                      <div className="absolute top-full left-4 -mt-1 border-4 border-transparent border-t-slate-900" />
+                                    </div>
+                                  </div>
+                                )}
+                                {renderRemarksStickyNote(item, true)}
                               </div>
 
                               {/* 下段: メンバー表示 ＆ クリックでメンバー増減ポップオーバー */}
@@ -5352,7 +5334,7 @@ export function InspectionScheduler({
       )}
 
       {/* 現場詳細ポップアップモーダル */}
-      {detailModalItem && (
+      {activeDetailItem && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full shadow-2xl space-y-4 animate-in fade-in zoom-in-95 duration-150 border border-slate-200 max-h-[90vh] overflow-y-auto">
             {/* ヘッダー */}
@@ -5363,11 +5345,11 @@ export function InspectionScheduler({
                 </div>
                 <div>
                   <h3 className="text-base font-black text-slate-900 leading-snug">
-                    {detailModalItem.siteName}
+                    {activeDetailItem.siteName}
                   </h3>
                   <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500 font-mono">
-                    <span>作業No: {detailModalItem.jobNo}</span>
-                    {detailModalItem.siteCode && <span>/ コード: {detailModalItem.siteCode}</span>}
+                    <span>作業No: {activeDetailItem.jobNo}</span>
+                    {activeDetailItem.siteCode && <span>/ コード: {activeDetailItem.siteCode}</span>}
                   </div>
                 </div>
               </div>
@@ -5383,12 +5365,12 @@ export function InspectionScheduler({
             {/* ステータスバナー */}
             <div className="flex items-center justify-between p-3 rounded-2xl border text-xs bg-slate-50/70 border-slate-200">
               <div className="flex items-center gap-2">
-                {isItemReportLocked(detailModalItem) ? (
+                {isItemReportLocked(activeDetailItem) ? (
                   <span className="px-2.5 py-1 bg-slate-200 text-slate-800 font-bold rounded-lg flex items-center gap-1.5 border border-slate-300">
                     <Lock className="w-3.5 h-3.5 text-slate-600" />
-                    🔒 点検報告書受領済（変更不可・完全ロック）
+                    🔒 点検報告書受領済（日程ロック・備考/ステータス編集可）
                   </span>
-                ) : detailModalItem.status === 'registered' ? (
+                ) : activeDetailItem.status === 'registered' ? (
                   <span className="px-2.5 py-1 bg-emerald-100 text-emerald-900 font-bold rounded-lg flex items-center gap-1.5 border border-emerald-300">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                     確定済 (再調整・移動可能)
@@ -5400,7 +5382,7 @@ export function InspectionScheduler({
                   </span>
                 )}
               </div>
-              <span className="font-bold text-slate-700">{detailModalItem.quantity}台</span>
+              <span className="font-bold text-slate-700">{activeDetailItem.quantity}台</span>
             </div>
 
             {/* 基本情報グリッド */}
@@ -5408,32 +5390,40 @@ export function InspectionScheduler({
               <div className="grid grid-cols-3 gap-2">
                 <span className="font-bold text-slate-500">点検予定日時:</span>
                 <span className="col-span-2 font-black text-indigo-950 font-mono">
-                  {detailModalItem.assignedDate || '未配置'} {detailModalItem.assignedStartTime || '09:00'} - {detailModalItem.assignedEndTime || '10:00'}
+                  {activeDetailItem.assignedDate || '未配置'} {formatInspectionTimeLabel(activeDetailItem)}
+                  {getInspectionTimeSlotType(activeDetailItem) !== 'custom' && (() => {
+                    const resolved = resolveCalendarTimesForItem(activeDetailItem);
+                    return (
+                      <span className="ml-1.5 text-[11px] font-medium text-slate-500">
+                        (カレンダー登録: {resolved.startTime} - {resolved.endTime})
+                      </span>
+                    );
+                  })()}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <span className="font-bold text-slate-500">作業名 (区分):</span>
                 <span className="col-span-2 font-bold text-slate-800">
-                  {detailModalItem.workName || '点検'}{detailModalItem.workCategory ? ` (${detailModalItem.workCategory})` : ''}
+                  {activeDetailItem.workName || '点検'}{activeDetailItem.workCategory ? ` (${activeDetailItem.workCategory})` : ''}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <span className="font-bold text-slate-500">地区 / 住所:</span>
                 <span className="col-span-2 text-slate-800 leading-relaxed">
-                  {detailModalItem.area ? `[${detailModalItem.area}] ` : ''}{detailModalItem.address || '-'}
+                  {activeDetailItem.area ? `[${activeDetailItem.area}] ` : ''}{activeDetailItem.address || '-'}
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <span className="font-bold text-slate-500">客先規則:</span>
                 <span className="col-span-2 text-slate-800 leading-relaxed">
-                  {detailModalItem.customerRules || 'なし'}
+                  {activeDetailItem.customerRules || 'なし'}
                 </span>
               </div>
-              {detailModalItem.conditions && (
+              {activeDetailItem.conditions && (
                 <div className="grid grid-cols-3 gap-2">
                   <span className="font-bold text-slate-500">注意事項:</span>
                   <span className="col-span-2 text-amber-900 font-medium leading-relaxed">
-                    {detailModalItem.conditions}
+                    {activeDetailItem.conditions}
                   </span>
                 </div>
               )}
@@ -5441,7 +5431,7 @@ export function InspectionScheduler({
 
             {/* CRM物件マッピング情報（物件No・設置場所・型式） */}
             {(() => {
-              const matchedCrm = crmByJobNoMap.get(normalizeJobNo(detailModalItem.jobNo));
+              const matchedCrm = crmByJobNoMap.get(normalizeJobNo(activeDetailItem.jobNo));
               if (!matchedCrm || !matchedCrm.doors || matchedCrm.doors.length === 0) return null;
               return (
                 <div className="bg-teal-50/60 rounded-2xl p-3.5 border border-teal-200 space-y-2 text-xs">
@@ -5484,8 +5474,8 @@ export function InspectionScheduler({
             <div className="space-y-1.5">
               <span className="text-xs font-bold text-slate-700 block">担当メンバー:</span>
               <div className="flex items-center gap-1.5 flex-wrap">
-                {detailModalItem.assignedUsers && detailModalItem.assignedUsers.length > 0 ? (
-                  detailModalItem.assignedUsers.map((u) => (
+                {activeDetailItem.assignedUsers && activeDetailItem.assignedUsers.length > 0 ? (
+                  activeDetailItem.assignedUsers.map((u) => (
                     <span
                       key={u.id}
                       onClick={(e) => {
@@ -5505,50 +5495,57 @@ export function InspectionScheduler({
               </div>
             </div>
 
-            {/* 貼紙・作業届・WEB入力ステータス */}
-            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-xs">
-              <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-                <div className="text-[10px] font-bold text-slate-500 mb-1">貼紙</div>
-                <div className="font-bold text-slate-800">
-                  {detailModalItem.metaA?.posterType && detailModalItem.metaA.posterType !== 'none'
-                    ? `貼紙${
-                        detailModalItem.metaA.posterType === 'post' || detailModalItem.metaA.posterType === 'postal'
-                          ? '郵送'
-                          : detailModalItem.metaA.posterType === 'mail'
-                          ? 'Mail'
-                          : detailModalItem.metaA.posterType === 'fax'
-                          ? 'Fax'
-                          : '直接'
-                      } (${detailModalItem.metaA.posterDone ? '✓済' : '未済'})`
-                    : 'なし'}
-                </div>
+            {/* 備考・連絡/手配ステータス（確定済でも編集可能） */}
+            <div className="pt-3 border-t border-slate-100 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-700 flex items-center gap-1.5">
+                  <StickyNote className="w-3.5 h-3.5 text-amber-600" />
+                  備考・連絡／手配ステータス
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => handleOpenMetaModal(activeDetailItem, e)}
+                  className="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 rounded-lg text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Edit3 className="w-3 h-3 text-amber-700" />
+                  <span>備考・ステータスを編集</span>
+                </button>
               </div>
-              <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-                <div className="text-[10px] font-bold text-slate-500 mb-1">作業届</div>
-                <div className="font-bold text-slate-800">
-                  {detailModalItem.metaA?.workNoticeType && detailModalItem.metaA.workNoticeType !== 'none'
-                    ? `${detailModalItem.metaA.workNoticeType.toUpperCase()} (${detailModalItem.metaA.workNoticeDone ? '✓済' : '未済'})`
-                    : 'なし'}
-                </div>
+
+              {/* クリックで備考モーダルを開く付箋欄 */}
+              <div
+                onClick={(e) => handleOpenMetaModal(activeDetailItem, e)}
+                className="bg-amber-50 hover:bg-amber-100/80 border border-amber-200 rounded-xl p-3 cursor-pointer transition-colors"
+                title="クリックして備考・全ステータスを編集"
+              >
+                <div className="text-[10px] font-bold text-amber-700 mb-1">備考メモ</div>
+                {activeDetailItem.metaA?.remarks ? (
+                  <div className="text-xs font-medium text-amber-950 whitespace-pre-wrap leading-relaxed">
+                    {activeDetailItem.metaA.remarks}
+                  </div>
+                ) : (
+                  <div className="text-xs text-amber-700/80 font-medium">
+                    備考は未設定です（クリックして入力）
+                  </div>
+                )}
               </div>
-              <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-                <div className="text-[10px] font-bold text-slate-500 mb-1">WEB入力</div>
-                <div className="font-bold text-slate-800">
-                  {detailModalItem.metaA?.webEntryType && detailModalItem.metaA.webEntryType !== 'none'
-                    ? `必要 (${detailModalItem.metaA.webEntryDone ? '✓済' : '未済'})`
-                    : 'なし'}
+
+              {/* クリックで即切替可能なステータスボタン群 */}
+              {renderMetaStatusButtons(activeDetailItem, 'flex items-center gap-1.5 flex-wrap') || (
+                <div className="text-[11px] text-slate-400">
+                  連絡・手配ステータス（Fax / Mail / Tel / 貼紙 / 作業届 / WEB入力）は未設定です
                 </div>
-              </div>
+              )}
             </div>
 
             {/* 操作・閉じるボタン */}
             <div className="flex items-center justify-between pt-3 border-t border-slate-100">
               <div>
-                {!isItemReportLocked(detailModalItem) && detailModalItem.status === 'registered' && (
+                {!isItemReportLocked(activeDetailItem) && activeDetailItem.status === 'registered' && (
                   <button
                     type="button"
                     onClick={() => {
-                      handleRevertToPlaced(detailModalItem.id);
+                      handleRevertToPlaced(activeDetailItem.id);
                       setDetailModalItem(null);
                     }}
                     className="px-3 py-1.5 text-xs font-bold text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer border border-rose-200"
@@ -5733,7 +5730,7 @@ export function InspectionScheduler({
               setMetaModalItem(null);
             }
           }}
-          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-[60] flex items-center justify-center p-4"
         >
           <div className="bg-white rounded-3xl p-6 sm:p-7 max-w-lg w-full shadow-2xl space-y-5 animate-in fade-in zoom-in-95 duration-150 border border-slate-200">
             {/* モーダルヘッダー */}
@@ -5779,6 +5776,50 @@ export function InspectionScheduler({
                   className="w-full px-3 py-2 bg-amber-50/40 border border-amber-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:ring-2 focus:ring-amber-500 focus:border-amber-500 font-medium"
                 />
               </div>
+
+              {/* 1.5 時間帯区分（未定 / AM / PM / 時間指定） */}
+              {(() => {
+                const isSlotLocked = metaModalItem.status === 'registered' && isItemReportLocked(metaModalItem);
+                const currentSlot = metaDraft.timeSlotType || 'custom';
+                return (
+                  <div className="bg-slate-50 px-3.5 py-2.5 rounded-2xl border border-slate-200/80 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                        時間帯区分
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {[
+                          { id: 'custom', label: '時間指定', activeCls: 'bg-indigo-600 text-white' },
+                          { id: 'undecided', label: '未定', activeCls: 'bg-slate-700 text-white' },
+                          { id: 'am', label: 'AM', activeCls: 'bg-sky-600 text-white' },
+                          { id: 'pm', label: 'PM', activeCls: 'bg-amber-600 text-white' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={isSlotLocked}
+                            onClick={() => setMetaDraft({ ...metaDraft, timeSlotType: opt.id as InspectionTimeSlotType })}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${
+                              isSlotLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                            } ${
+                              currentSlot === opt.id
+                                ? `${opt.activeCls} shadow-xs`
+                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                      <span>カレンダー登録時: 未定・AM＝9:00〜10:00 / PM＝13:00〜14:00</span>
+                      {isSlotLocked && <span className="text-slate-600 font-bold">報告書受領済のため変更不可</span>}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 2. ステータスボタン系 (クリックで状態が変わる系) */}
               <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200/80 space-y-3">
