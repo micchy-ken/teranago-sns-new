@@ -4,10 +4,10 @@
  * その日の何番目のバージョンかを示すデイリー番号 (#1, #2, ...) を更新してください。
  */
 export const APP_VERSION = {
-  version: '2026.11.30.3',
-  date: '2026-11-30',
-  releaseNumber: 3,
+  version: '2026.12.03.1',
+  date: '2026-12-03',
+  releaseNumber: 1,
   timeZone: 'Asia/Tokyo (JST)',
-  display: 'v2026.11.30 #3 (JST)',
-  description: '在庫データで現場コードを初めて検出した際に連携通知を表示し、現行と在庫ツールで現場名が異なる場合は双方を比較して選択できるポップアップを追加'
+  display: 'v2026.12.03 #1 (JST)',
+  description: 'PDFプレビューをpdfjs-distによるCanvas直接描画方式へ刷新し全4箇所（ファイルプレビュー・文書管理・ファイル管理・資格管理）を統一（WEB越し・モバイル・PWA環境での表示対応）'
 } as const;

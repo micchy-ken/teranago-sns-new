@@ -1,38 +1,29 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  Building,
   Calendar,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronsDown,
   ChevronsUp,
   Clock,
-  Database,
   Download,
-  Edit3,
   ExternalLink,
   Eye,
   FileText,
-  HardHat,
   Image as ImageIcon,
   Layers,
-  Loader2,
   MessageSquare,
   Paperclip,
-  Save,
   Send,
   Trash2,
-  User as UserIcon,
 } from 'lucide-react';
-import { Site, SiteAttachment, SiteComment, SiteStatus } from '../../types/site';
+import { Site, SiteAttachment, SiteComment } from '../../types/site';
 import { AttachmentFile, CalendarEvent, User } from '../../types';
 import { API_BASE_URL, appendAuthTokenToUrl } from '../../config/api';
 import { resolveFileUrl } from '../../utils/fileUpload';
 import { getAvatarUrl, handleAvatarError } from '../../utils/avatar';
 import { triggerOpenUserModal } from '../../utils/userModal';
-import { SITE_CODE_PATTERN } from '../../utils/siteUtils';
+import { SiteBasicInfoSection, SiteCodeAutoCheckState } from './SiteBasicInfoSection';
 
 interface SiteDashboardTabProps {
   currentSite: Site;
@@ -48,13 +39,7 @@ interface SiteDashboardTabProps {
   isSaving: boolean;
   isInventorySynced?: boolean;
   isSyncingInventory?: boolean;
-  siteCodeAutoCheck?: {
-    status: 'idle' | 'checking' | 'found' | 'not_found';
-    code: string;
-    matchedSiteName?: string;
-    mainPartsCount?: number;
-    subPartsCount?: number;
-  };
+  siteCodeAutoCheck?: SiteCodeAutoCheckState;
   onStartEditInfo: () => void;
   onSaveInfo: () => void;
   onCancelEditInfo: () => void;
@@ -64,25 +49,13 @@ interface SiteDashboardTabProps {
   isSubmittingComment: boolean;
   onAddComment: (e: React.FormEvent) => void;
   // ナビゲーション・アクション
-  onSwitchTab: (tab: 'parts' | 'timeline' | 'schedule' | 'info' | 'export', options?: { openInventoryLinker?: boolean }) => void;
+  onSwitchTab: (tab: 'parts' | 'timeline' | 'schedule' | 'input' | 'info' | 'export', options?: { openInventoryLinker?: boolean }) => void;
   onOpenPreview: (file: AttachmentFile) => void;
   onOpenCalendarEvent: (eventId: string, date?: string, targetUser?: User) => void;
   onDeleteSite: () => void;
 }
 
-type SectionKey = 'details' | 'media' | 'workers' | 'comments';
-
-interface AggregatedWorker {
-  key: string;
-  user?: User;
-  id?: string;
-  name: string;
-  department?: string;
-  avatarUrl?: string;
-  isCoWorker: boolean;
-  partCount: number;
-  eventCount: number;
-}
+type SectionKey = 'details' | 'media' | 'schedule' | 'comments';
 
 /** JST (Asia/Tokyo) 基準で YYYY-MM-DD の当日日付文字列を返す */
 function getTodayJstDateStr(): string {
@@ -131,20 +104,6 @@ function formatFileSize(size?: number | string): string {
   return size || '';
 }
 
-const SITE_STATUS_LABEL: Record<SiteStatus, string> = {
-  not_started: '未着手',
-  in_progress: '施工進行中',
-  completed: '全施工完了',
-  on_hold: '保留',
-};
-
-const SITE_STATUS_COLOR: Record<SiteStatus, string> = {
-  not_started: 'text-slate-600',
-  in_progress: 'text-indigo-700',
-  completed: 'text-emerald-700',
-  on_hold: 'text-rose-700',
-};
-
 export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
   currentSite,
   allUsers,
@@ -175,16 +134,12 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
   const computeInitialOpenSections = (): Record<SectionKey, boolean> => {
     const hasInitialMedia =
       (currentSite.attachments?.length || 0) > 0 || drawings.length > 0;
-    const hasInitialWorkers = Boolean(
-      (currentSite.coWorkers && currentSite.coWorkers.length > 0) ||
-        (currentSite.mainParts || []).some((p) => p.workerId || p.workerName) ||
-        siteEvents.length > 0
-    );
+    const hasInitialSchedule = siteEvents.length > 0;
     const hasInitialComments = (currentSite.comments?.length || 0) > 0;
     return {
       details: true,
       media: hasInitialMedia,
-      workers: hasInitialWorkers,
+      schedule: hasInitialSchedule,
       comments: hasInitialComments,
     };
   };
@@ -197,19 +152,17 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
   // サブトグル状態
   const [showAllPhotos, setShowAllPhotos] = useState(false);
   const [showAllComments, setShowAllComments] = useState(false);
-  const [showScheduleList, setShowScheduleList] = useState(() => siteEvents.length > 0);
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Record<string, boolean>>({});
 
   // ユーザーの手動トグル操作を記録（手動操作後は自動開閉で上書きしない）
   const manualSectionsRef = useRef<Partial<Record<SectionKey, boolean>>>({});
-  const manualScheduleRef = useRef(false);
   const prevSiteIdRef = useRef(currentSite.id);
 
   // スクロールアンカー参照
   const sectionRefs = {
     details: useRef<HTMLDivElement>(null),
     media: useRef<HTMLDivElement>(null),
-    workers: useRef<HTMLDivElement>(null),
+    schedule: useRef<HTMLDivElement>(null),
     comments: useRef<HTMLDivElement>(null),
   };
 
@@ -222,12 +175,12 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
   const allCollapsed = Object.values(openSections).every((v) => !v);
 
   const expandAll = () => {
-    manualSectionsRef.current = { details: true, media: true, workers: true, comments: true };
-    setOpenSections({ details: true, media: true, workers: true, comments: true });
+    manualSectionsRef.current = { details: true, media: true, schedule: true, comments: true };
+    setOpenSections({ details: true, media: true, schedule: true, comments: true });
   };
   const collapseAll = () => {
-    manualSectionsRef.current = { details: true, media: true, workers: true, comments: true };
-    setOpenSections({ details: false, media: false, workers: false, comments: false });
+    manualSectionsRef.current = { details: true, media: true, schedule: true, comments: true };
+    setOpenSections({ details: false, media: false, schedule: false, comments: false });
   };
 
   const jumpToSection = (key: SectionKey) => {
@@ -275,108 +228,6 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
     return { text: `完工予定から ${Math.abs(diff)}日経過`, tone: 'text-rose-600' };
   }, [currentSite.endDate, currentSite.status]);
 
-  // 施工担当メンバー統合リスト（同行者 + 部品担当 + 施工予定参加者 ※主担当施工者は現場詳細と重複するため除外）
-  const workers = useMemo<AggregatedWorker[]>(() => {
-    const map = new Map<string, AggregatedWorker>();
-
-    const findMatchedUser = (id?: string, name?: string): User | undefined => {
-      if (id) {
-        const byId = allUsers.find((u) => String(u.id) === String(id));
-        if (byId) return byId;
-      }
-      if (name) {
-        const trimmed = name.trim();
-        const byName = allUsers.find((u) => u.name.trim() === trimmed);
-        if (byName) return byName;
-      }
-      return undefined;
-    };
-
-    const upsert = (params: {
-      id?: string;
-      name?: string;
-      userObj?: User;
-      isCoWorker?: boolean;
-      addPart?: number;
-      addEvent?: number;
-    }) => {
-      const matched = params.userObj || findMatchedUser(params.id, params.name);
-      const displayName = (matched?.name || params.name || '').trim();
-      const uid = matched?.id || params.id;
-      if (!displayName && !uid) return;
-
-      const key = uid ? `id:${String(uid)}` : `name:${displayName}`;
-      const existing = map.get(key);
-      if (existing) {
-        if (params.isCoWorker) existing.isCoWorker = true;
-        if (params.addPart) existing.partCount += params.addPart;
-        if (params.addEvent) existing.eventCount += params.addEvent;
-        if (!existing.user && matched) {
-          existing.user = matched;
-          existing.avatarUrl = matched.avatarUrl;
-          existing.department = matched.department;
-        }
-      } else {
-        map.set(key, {
-          key,
-          user: matched,
-          id: uid,
-          name: displayName || String(uid),
-          department: matched?.department,
-          avatarUrl: matched?.avatarUrl,
-          isCoWorker: Boolean(params.isCoWorker),
-          partCount: params.addPart || 0,
-          eventCount: params.addEvent || 0,
-        });
-      }
-    };
-
-    // 1. 同行者
-    for (const cw of currentSite.coWorkers || []) {
-      if (typeof cw === 'string') {
-        const trimmed = (cw as string).trim();
-        if (trimmed) upsert({ name: trimmed, isCoWorker: true });
-      } else if (cw && (cw.id || cw.name)) {
-        upsert({ id: cw.id, name: cw.name, isCoWorker: true });
-      }
-    }
-
-    // 2. 主要部品の担当者
-    for (const part of currentSite.mainParts || []) {
-      if (part.workerId || part.workerName) {
-        upsert({
-          id: part.workerId,
-          name: part.workerName,
-          addPart: 1,
-        });
-      }
-    }
-
-    // 3. 施工予定（カレンダー）の参加者
-    for (const evt of siteEvents) {
-      const attendees =
-        evt.attendees && evt.attendees.length > 0
-          ? evt.attendees
-          : evt.createdBy
-            ? [evt.createdBy]
-            : [];
-      for (const att of attendees) {
-        upsert({
-          id: att.id,
-          name: att.name,
-          userObj: att,
-          addEvent: 1,
-        });
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) => {
-      if (a.partCount !== b.partCount) return b.partCount - a.partCount;
-      if (a.eventCount !== b.eventCount) return b.eventCount - a.eventCount;
-      return a.name.localeCompare(b.name, 'ja');
-    });
-  }, [currentSite.coWorkers, currentSite.mainParts, siteEvents, allUsers]);
-
   // コメント最新順ソート
   const sortedComments = useMemo<SiteComment[]>(() => {
     const list = currentSite.comments || [];
@@ -391,7 +242,7 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
   const visibleComments = showAllComments ? sortedComments : sortedComments.slice(0, 5);
 
   const hasMediaData = photos.length > 0 || drawings.length > 0 || otherAttachments.length > 0;
-  const hasWorkersData = workers.length > 0 || siteEvents.length > 0;
+  const hasScheduleData = siteEvents.length > 0;
   const hasCommentsData = sortedComments.length > 0;
 
   // 別の現場へ切り替えた際に初期開閉状態をリセットし、非同期読み込みで情報が到着した場合も未操作なら自動展開
@@ -399,14 +250,12 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
     if (prevSiteIdRef.current !== currentSite.id) {
       prevSiteIdRef.current = currentSite.id;
       manualSectionsRef.current = {};
-      manualScheduleRef.current = false;
       setOpenSections({
         details: true,
         media: hasMediaData,
-        workers: hasWorkersData,
+        schedule: hasScheduleData,
         comments: hasCommentsData,
       });
-      setShowScheduleList(siteEvents.length > 0);
       return;
     }
 
@@ -417,8 +266,8 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
         next.media = true;
         changed = true;
       }
-      if (!manualSectionsRef.current.workers && hasWorkersData && !prev.workers) {
-        next.workers = true;
+      if (!manualSectionsRef.current.schedule && hasScheduleData && !prev.schedule) {
+        next.schedule = true;
         changed = true;
       }
       if (!manualSectionsRef.current.comments && hasCommentsData && !prev.comments) {
@@ -427,11 +276,7 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
       }
       return changed ? next : prev;
     });
-
-    if (!manualScheduleRef.current && siteEvents.length > 0) {
-      setShowScheduleList(true);
-    }
-  }, [currentSite.id, hasMediaData, hasWorkersData, hasCommentsData, siteEvents.length]);
+  }, [currentSite.id, hasMediaData, hasScheduleData, hasCommentsData]);
 
   const handleOpenPrimaryCalendar = () => {
     const primaryUser = allUsers.find(
@@ -530,23 +375,23 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
           </div>
         </button>
 
-        {/* KPI 4: 施工担当・コメント */}
+        {/* KPI 4: 施工予定・コメント */}
         <button
           type="button"
-          onClick={() => jumpToSection('workers')}
+          onClick={() => jumpToSection(siteEvents.length > 0 ? 'schedule' : 'comments')}
           className="text-left p-3.5 bg-white rounded-xl border border-slate-200 hover:border-indigo-300 transition-colors cursor-pointer group"
         >
           <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
             <span className="flex items-center gap-1.5">
-              <HardHat className="w-3.5 h-3.5 text-slate-600" />
-              施工担当・申し送り
+              <MessageSquare className="w-3.5 h-3.5 text-slate-600" />
+              施工予定・申し送り
             </span>
             <ChevronRight className="w-3.5 h-3.5 text-slate-300 group-hover:text-indigo-500 transition-colors" />
           </div>
           <div className="mt-1.5 flex items-baseline gap-3 font-mono tabular-nums">
             <span className="text-lg font-extrabold text-slate-900">
-              {workers.length}
-              <span className="text-[11px] font-sans font-semibold text-slate-500 ml-0.5">名</span>
+              {siteEvents.length}
+              <span className="text-[11px] font-sans font-semibold text-slate-500 ml-0.5">予定</span>
             </span>
             <span className="text-slate-300">/</span>
             <span className="text-lg font-extrabold text-slate-900">
@@ -555,7 +400,9 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
             </span>
           </div>
           <div className="mt-1 text-[11px] text-slate-500 truncate">
-            施工予定・実績 {siteEvents.length}件
+            {sortedComments[0]?.createdAt
+              ? `最終コメント ${formatJstDateTime(sortedComments[0].createdAt)}`
+              : 'クリックで予定・申し送りへ'}
           </div>
         </button>
       </div>
@@ -568,7 +415,7 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
             [
               { key: 'details', label: '現場詳細' },
               { key: 'media', label: `写真・図面 (${photos.length + drawings.length})` },
-              { key: 'workers', label: `施工担当 (${workers.length})` },
+              { key: 'schedule', label: `施工スケジュール (${siteEvents.length})` },
               { key: 'comments', label: `コメント (${sortedComments.length})` },
             ] as { key: SectionKey; label: string }[]
           ).map((item) => {
@@ -617,428 +464,27 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
         </div>
       </div>
 
-      {/* SECTION 1: 現場詳細情報 */}
-      <div
-        ref={sectionRefs.details}
-        className="bg-white rounded-xl border border-slate-200 overflow-hidden"
-      >
-        <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={() => toggleSection('details')}
-            className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer group"
-            aria-expanded={openSections.details}
-          >
-            <ChevronDown
-              className={`w-4 h-4 text-slate-400 group-hover:text-indigo-600 transition-transform duration-150 shrink-0 ${
-                openSections.details ? 'rotate-0' : '-rotate-90'
-              }`}
-            />
-            <Building className="w-4 h-4 text-indigo-600 shrink-0" />
-            <span className="font-bold text-sm text-slate-900 whitespace-nowrap">現場詳細情報</span>
-            {!openSections.details && (
-              <span className="text-xs text-slate-500 truncate ml-1">
-                {[
-                  currentSite.siteCode ? `コード ${currentSite.siteCode}` : 'コード未連携',
-                  currentSite.customerName || '元請未設定',
-                  `EG ${currentSite.egCount}台`,
-                  SITE_STATUS_LABEL[currentSite.status],
-                ].join(' · ')}
-              </span>
-            )}
-          </button>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {!isEditingInfo ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenSections((prev) => ({ ...prev, details: true }));
-                  onStartEditInfo();
-                }}
-                className="px-2.5 py-1 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>編集</span>
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onSaveInfo}
-                  disabled={isSaving}
-                  className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>保存</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onCancelEditInfo}
-                  disabled={isSaving}
-                  className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  キャンセル
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {openSections.details && (
-          <div className="p-4">
-            {!isEditingInfo ? (
-              <div className="space-y-4 text-xs">
-                <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-3.5">
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">現場コード</dt>
-                    <dd className="mt-0.5 flex flex-wrap items-center gap-2">
-                      {currentSite.siteCode ? (
-                        <>
-                          <a
-                            href={`https://sql.teranago.synology.me/genba?code=${encodeURIComponent(currentSite.siteCode.trim())}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-mono font-bold text-indigo-700 hover:text-indigo-900 hover:underline"
-                            title={`現場コード「${currentSite.siteCode}」の外部データを新規ウインドウで開く`}
-                          >
-                            <span>{currentSite.siteCode}</span>
-                            <ExternalLink className="w-3 h-3 text-indigo-500" />
-                          </a>
-                          {isSyncingInventory ? (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-bold whitespace-nowrap">
-                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                              <span>在庫照合中</span>
-                            </span>
-                          ) : isInventorySynced ? (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold whitespace-nowrap">
-                              <CheckCircle2 className="w-2.5 h-2.5" />
-                              <span>在庫連携済</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold whitespace-nowrap">
-                              <Database className="w-2.5 h-2.5" />
-                              <span>在庫未同期</span>
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="text-slate-400">未連携</span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onSwitchTab('parts', { openInventoryLinker: !currentSite.siteCode })}
-                        className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer whitespace-nowrap"
-                      >
-                        {currentSite.siteCode ? '主要部品タブで同期' : '主要部品タブで連携 →'}
-                      </button>
-                    </dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">現場名</dt>
-                    <dd className="mt-0.5 font-bold text-slate-900">{currentSite.siteName}</dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">元請 / 取引先</dt>
-                    <dd className="mt-0.5 text-slate-800">{currentSite.customerName || '未設定'}</dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">図面番号</dt>
-                    <dd className="mt-0.5 font-mono text-slate-800">{currentSite.orderNo || '未設定'}</dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">EG台数</dt>
-                    <dd className="mt-0.5 font-bold font-mono tabular-nums text-indigo-700">
-                      {currentSite.egCount} 台
-                    </dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">主担当施工者</dt>
-                    <dd className="mt-0.5">
-                      {currentSite.primaryWorkerName || currentSite.primaryWorkerId ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            triggerOpenUserModal(currentSite.primaryWorkerId || currentSite.primaryWorkerName)
-                          }
-                          className="font-bold text-slate-800 hover:text-indigo-600 hover:underline transition-colors cursor-pointer"
-                          title="主担当施工者の社員詳細を表示"
-                        >
-                          {currentSite.primaryWorkerName}
-                        </button>
-                      ) : (
-                        <span className="text-slate-400">未定</span>
-                      )}
-                    </dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">工期（着工〜完工）</dt>
-                    <dd className="mt-0.5 font-mono tabular-nums text-slate-800">
-                      {currentSite.startDate || '未定'} 〜 {currentSite.endDate || '未定'}
-                    </dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">主な施工日</dt>
-                    <dd className="mt-0.5 font-mono tabular-nums text-slate-800">
-                      {currentSite.constructionDate || '未定'}
-                    </dd>
-                  </div>
-
-                  <div>
-                    <dt className="text-[11px] font-semibold text-slate-500">全体進捗</dt>
-                    <dd className={`mt-0.5 font-bold ${SITE_STATUS_COLOR[currentSite.status]}`}>
-                      {SITE_STATUS_LABEL[currentSite.status]}
-                    </dd>
-                  </div>
-
-                  <div className="sm:col-span-2 lg:col-span-3">
-                    <dt className="text-[11px] font-semibold text-slate-500">施工場所 / 住所</dt>
-                    <dd className="mt-0.5 text-slate-800">{currentSite.address || '未設定'}</dd>
-                  </div>
-                </dl>
-
-                {currentSite.notes && (
-                  <div className="pt-3 border-t border-slate-100">
-                    <div className="text-[11px] font-semibold text-slate-500 mb-1">備考 / 特記事項</div>
-                    <p className="text-slate-700 whitespace-pre-wrap leading-relaxed bg-slate-50/70 p-3 rounded-lg border border-slate-100">
-                      {currentSite.notes}
-                    </p>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-3 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="block text-[11px] font-bold text-slate-700">現場コード</label>
-                      {(infoForm.siteCode || currentSite.siteCode) && (
-                        <a
-                          href={`https://sql.teranago.synology.me/genba?code=${encodeURIComponent(
-                            (infoForm.siteCode || currentSite.siteCode || '').trim()
-                          )}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-0.5 text-[10px] font-bold text-indigo-600 hover:text-indigo-800 hover:underline"
-                        >
-                          <span>外部確認</span>
-                          <ExternalLink className="w-2.5 h-2.5" />
-                        </a>
-                      )}
-                    </div>
-                    {(() => {
-                      const trimmedCode = (infoForm.siteCode || '').trim();
-                      const isSiteCodeInvalid = trimmedCode.length > 0 && !SITE_CODE_PATTERN.test(trimmedCode);
-                      return (
-                        <>
-                          <input
-                            type="text"
-                            value={infoForm.siteCode || ''}
-                            onChange={(e) => setInfoForm((prev) => ({ ...prev, siteCode: e.target.value }))}
-                            placeholder="例: NHQ136A（未連携時は空欄可）"
-                            aria-invalid={isSiteCodeInvalid}
-                            className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold focus:outline-none focus:ring-1 transition-colors ${
-                              isSiteCodeInvalid
-                                ? 'bg-rose-50/50 border border-rose-400 text-rose-900 focus:ring-rose-500'
-                                : 'bg-white border border-slate-300 text-indigo-900 focus:ring-indigo-500'
-                            }`}
-                          />
-                          {isSiteCodeInvalid && (
-                            <div
-                              role="alert"
-                              className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-[11px] leading-snug flex items-start gap-1.5"
-                            >
-                              <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
-                              <span>
-                                現場コードの形式が正しくありません。「アルファベット3文字＋数字3文字＋アルファベット1文字」（例: NHQ136A）で入力してください。
-                              </span>
-                            </div>
-                          )}
-                          {!isSiteCodeInvalid && siteCodeAutoCheck && siteCodeAutoCheck.status === 'checking' && (
-                            <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-50/70 border border-indigo-200 text-indigo-700 text-[11px] leading-snug flex items-center gap-1.5">
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                              <span>在庫データに同じ現場コード「{siteCodeAutoCheck.code}」があるか確認中...</span>
-                            </div>
-                          )}
-                          {!isSiteCodeInvalid && siteCodeAutoCheck && siteCodeAutoCheck.status === 'found' && (
-                            <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] leading-snug flex items-start gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                              <span>
-                                在庫データに同じ現場コード「<span className="font-mono font-bold">{siteCodeAutoCheck.code}</span>」
-                                {siteCodeAutoCheck.matchedSiteName ? `（${siteCodeAutoCheck.matchedSiteName}）` : ''}
-                                を検出しました（主要部品 {siteCodeAutoCheck.mainPartsCount ?? 0}台 / 付属部品 {siteCodeAutoCheck.subPartsCount ?? 0}件）。「保存」すると自動で連携します。
-                                {siteCodeAutoCheck.matchedSiteName &&
-                                  (infoForm.siteName || currentSite.siteName || '').trim() &&
-                                  siteCodeAutoCheck.matchedSiteName.trim() !== (infoForm.siteName || currentSite.siteName || '').trim() && (
-                                    <span className="block mt-0.5 font-bold text-amber-800">
-                                      ※現行の現場名と異なるため、保存時にどちらの現場名を使用するか選択できます。
-                                    </span>
-                                  )}
-                              </span>
-                            </div>
-                          )}
-                          {!isSiteCodeInvalid && siteCodeAutoCheck && siteCodeAutoCheck.status === 'not_found' && (
-                            <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-600 text-[11px] leading-snug flex items-start gap-1.5">
-                              <Database className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
-                              <span>
-                                在庫データに一致する現場コード「<span className="font-mono font-bold">{siteCodeAutoCheck.code}</span>」は見つかりませんでした（現場コードのみ保存できます）。
-                              </span>
-                            </div>
-                          )}
-                        </>
-                      );
-                    })()}
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">現場名</label>
-                    <input
-                      type="text"
-                      value={infoForm.siteName || ''}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, siteName: e.target.value }))}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-900 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">元請 / 取引先</label>
-                    <input
-                      type="text"
-                      value={infoForm.customerName || ''}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, customerName: e.target.value }))}
-                      placeholder="例: 株式会社〇〇建設"
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">図面番号</label>
-                    <input
-                      type="text"
-                      value={infoForm.orderNo || ''}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, orderNo: e.target.value }))}
-                      placeholder="例: DRW-2026-001"
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">施工場所 / 住所</label>
-                  <input
-                    type="text"
-                    value={infoForm.address || ''}
-                    onChange={(e) => setInfoForm((prev) => ({ ...prev, address: e.target.value }))}
-                    placeholder="例: 東京都千代田区〇〇 1-2-3"
-                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">EG台数</label>
-                    <input
-                      type="number"
-                      min={1}
-                      value={infoForm.egCount ?? 1}
-                      onChange={(e) =>
-                        setInfoForm((prev) => ({
-                          ...prev,
-                          egCount: Math.max(1, parseInt(e.target.value, 10) || 1),
-                        }))
-                      }
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">着工日</label>
-                    <input
-                      type="date"
-                      value={infoForm.startDate || ''}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, startDate: e.target.value }))}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">完工日</label>
-                    <input
-                      type="date"
-                      value={infoForm.endDate || ''}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, endDate: e.target.value }))}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">主な施工日</label>
-                    <input
-                      type="date"
-                      value={infoForm.constructionDate || ''}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, constructionDate: e.target.value }))}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">主担当施工者</label>
-                    <select
-                      value={infoForm.primaryWorkerId || ''}
-                      onChange={(e) => {
-                        const u = allUsers.find((x) => x.id === e.target.value);
-                        setInfoForm((prev) => ({
-                          ...prev,
-                          primaryWorkerId: e.target.value,
-                          primaryWorkerName: u?.name || '',
-                        }));
-                      }}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    >
-                      <option value="">未割り当て</option>
-                      {allUsers.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">全体進捗</label>
-                    <select
-                      value={infoForm.status || 'not_started'}
-                      onChange={(e) => setInfoForm((prev) => ({ ...prev, status: e.target.value as SiteStatus }))}
-                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                    >
-                      <option value="not_started">未着手</option>
-                      <option value="in_progress">施工進行中</option>
-                      <option value="completed">全施工完了</option>
-                      <option value="on_hold">保留</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">備考 / 特記事項</label>
-                  <textarea
-                    rows={2}
-                    value={infoForm.notes || ''}
-                    onChange={(e) => setInfoForm((prev) => ({ ...prev, notes: e.target.value }))}
-                    placeholder="特記事項や現場注意点を記入..."
-                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:ring-1 focus:ring-indigo-500"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      {/* SECTION 1: 現場詳細情報（入力タブと共通コンポーネント） */}
+      <SiteBasicInfoSection
+        currentSite={currentSite}
+        allUsers={allUsers}
+        isEditingInfo={isEditingInfo}
+        infoForm={infoForm}
+        setInfoForm={setInfoForm}
+        isSaving={isSaving}
+        isInventorySynced={isInventorySynced}
+        isSyncingInventory={isSyncingInventory}
+        siteCodeAutoCheck={siteCodeAutoCheck}
+        onStartEditInfo={onStartEditInfo}
+        onSaveInfo={onSaveInfo}
+        onCancelEditInfo={onCancelEditInfo}
+        onSwitchTab={onSwitchTab}
+        collapsible={true}
+        isOpen={openSections.details}
+        onToggle={() => toggleSection('details')}
+        onForceOpen={() => setOpenSections((prev) => ({ ...prev, details: true }))}
+        sectionRef={sectionRefs.details}
+      />
 
       {/* SECTION 2: 登録写真・施工図面一覧 */}
       <div
@@ -1315,29 +761,29 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
         )}
       </div>
 
-      {/* SECTION 3: 施工担当一覧・施工スケジュール */}
+      {/* SECTION 3: 施工スケジュール */}
       <div
-        ref={sectionRefs.workers}
+        ref={sectionRefs.schedule}
         className="bg-white rounded-xl border border-slate-200 overflow-hidden"
       >
         <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => toggleSection('workers')}
+            onClick={() => toggleSection('schedule')}
             className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer group"
-            aria-expanded={openSections.workers}
+            aria-expanded={openSections.schedule}
           >
             <ChevronDown
               className={`w-4 h-4 text-slate-400 group-hover:text-indigo-600 transition-transform duration-150 shrink-0 ${
-                openSections.workers ? 'rotate-0' : '-rotate-90'
+                openSections.schedule ? 'rotate-0' : '-rotate-90'
               }`}
             />
-            <HardHat className="w-4 h-4 text-amber-600 shrink-0" />
+            <Calendar className="w-4 h-4 text-amber-600 shrink-0" />
             <span className="font-bold text-sm text-slate-900 whitespace-nowrap">
-              施工担当一覧・スケジュール
+              施工スケジュール
             </span>
             <span className="text-xs text-slate-500 font-mono tabular-nums truncate">
-              担当 {workers.length}名 · 予定・実績 {siteEvents.length}件
+              予定・実績 {siteEvents.length}件
             </span>
           </button>
 
@@ -1361,89 +807,14 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
           </div>
         </div>
 
-        {openSections.workers && (
-          <div className="p-4 space-y-4">
-            {/* 施工担当メンバー一覧 */}
-            {workers.length === 0 ? (
+        {openSections.schedule && (
+          <div className="p-4">
+            {siteEvents.length === 0 ? (
               <div className="py-5 px-4 bg-slate-50/70 border border-dashed border-slate-200 rounded-lg text-center text-xs text-slate-500">
-                施工担当者はまだ割り当てられていません。主要部品の担当者設定、または「施工予定・実績」タブ／カレンダーから予定を登録すると一覧表示されます。
+                カレンダーに紐づく施工予定・実績はまだありません。
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {workers.map((w) => {
-                  const roleParts: string[] = [];
-                  if (w.isCoWorker) roleParts.push('同行');
-                  if (w.partCount > 0) roleParts.push(`部品 ${w.partCount}台`);
-                  if (w.eventCount > 0) roleParts.push(`予定 ${w.eventCount}件`);
-
-                  return (
-                    <button
-                      key={w.key}
-                      type="button"
-                      onClick={() => triggerOpenUserModal(w.user || w.id || w.name)}
-                      className="flex items-center gap-3 p-2.5 rounded-lg border border-slate-200 hover:border-indigo-300 hover:bg-slate-50/70 text-left transition-colors cursor-pointer group"
-                      title={`${w.name} さんの社員詳細を表示`}
-                    >
-                      {w.avatarUrl || w.user ? (
-                        <img
-                          src={getAvatarUrl(w.avatarUrl)}
-                          onError={handleAvatarError}
-                          alt={w.name}
-                          className="w-9 h-9 rounded-full object-cover border border-slate-200 shrink-0"
-                        />
-                      ) : (
-                        <div className="w-9 h-9 rounded-full bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
-                          <UserIcon className="w-4 h-4" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline gap-1.5 min-w-0">
-                          <span className="font-bold text-xs text-slate-900 group-hover:text-indigo-700 truncate">
-                            {w.name}
-                          </span>
-                          {w.department && (
-                            <span className="text-[10px] text-slate-400 truncate">
-                              {w.department}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-500 font-medium truncate mt-0.5">
-                          {roleParts.length > 0 ? roleParts.join(' · ') : '施工担当'}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* 施工スケジュール（サブトグル） */}
-            <div className="pt-3 border-t border-slate-100 space-y-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  manualScheduleRef.current = true;
-                  setShowScheduleList((prev) => !prev);
-                }}
-                className="flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-indigo-700 transition-colors cursor-pointer"
-                aria-expanded={showScheduleList}
-              >
-                <ChevronDown
-                  className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-150 ${
-                    showScheduleList ? 'rotate-0' : '-rotate-90'
-                  }`}
-                />
-                <span>施工スケジュール一覧</span>
-                <span className="font-mono tabular-nums text-slate-400">({siteEvents.length}件)</span>
-              </button>
-
-              {showScheduleList && (
-                siteEvents.length === 0 ? (
-                  <div className="text-xs text-slate-400 py-2">
-                    カレンダーに紐づく施工予定・実績はまだありません。
-                  </div>
-                ) : (
-                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
                     {siteEvents.map((evt, idx) => {
                       const startDate = new Date(evt.start);
                       const endDate = evt.end ? new Date(evt.end) : null;
@@ -1579,10 +950,8 @@ export const SiteDashboardTab: React.FC<SiteDashboardTabProps> = ({
                         </div>
                       );
                     })}
-                  </div>
-                )
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
       </div>
